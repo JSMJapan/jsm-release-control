@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I -B
+"""#2946: точка входа осмотрщика на сервере (forced command пользователя jsm-inspect). Код — jsm_inspect.py рядом."""
+import sys
+
+sys.path.insert(0, '/usr/local/lib/jsm-inspect')
+import jsm_inspect  # noqa: E402
+
+sys.exit(jsm_inspect.main())
