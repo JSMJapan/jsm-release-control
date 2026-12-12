@@ -1,0 +1,32 @@
+name: 'Catalogue TEST pack — disposable receiver checks'
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/catalogue-test-pack-ci.yml'
+      - 'ops/seo-test-pack/**'
+      - 'scripts/seo_test_pack.py'
+      - 'tests/test_seo_test_pack.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/catalogue-test-pack-ci.yml'
+      - 'ops/seo-test-pack/**'
+      - 'scripts/seo_test_pack.py'
+      - 'tests/test_seo_test_pack.py'
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the credential-free Apache runtime on the disposable runner
+        run: docker build --iidfile "$RUNNER_TEMP/catalogue-image-id" ops/seo-test-pack
+      - name: Verify pack admission and run only synthetic input in the isolated container
+        run: |
+          export SYNTHETIC_CATALOGUE_IMAGE="$(cat "$RUNNER_TEMP/catalogue-image-id")"
+          python3 -I -B -m unittest discover -s tests -p 'test_seo_test_pack.py' -v
