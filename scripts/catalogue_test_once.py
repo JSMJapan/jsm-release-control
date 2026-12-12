@@ -35,7 +35,16 @@ class Verdict:
 
 
 # Bind only verified external DEC-37 verdicts. Incomplete sets refuse any transfer.
-REVIEW_PINS = {PUBLIC_PR: (), PRIVATE_PR: ()}
+REVIEW_PINS = {
+    PUBLIC_PR: (
+        Verdict("comment", 7653535020, 327623967, "2997d85067c683694469c35aeb165f0d05b77613a5cfe164761dae6f8864544c"),
+        Verdict("comment", 7653665822, 327623967, "fae22b04a595fcf6e2dd1a45bbb956e93ee5fbf6883eda0e45a4843e8069017b"),
+    ),
+    PRIVATE_PR: (
+        Verdict("comment", 7653606446, 327623967, "de96584a8ceccfaf8ab005403c71091f0f00946167c009b22845c7ccee7974cf"),
+        Verdict("comment", 7653611695, 327623967, "9303f18e414cb02f1c4925a3466b0bafc5dee138b4b284ed7e167be1e49bba46"),
+    ),
+}
 SAFE_FAILURES = frozenset(("SOURCE_REVIEWS_REQUIRED", "SOURCE_HEAD_CHANGED", "SOURCE_REVIEW_CHANGED",
                            "REGISTRATION_REQUIRED", "CONTROL_ENVIRONMENT_REFUSED", "CONTROL_RUN_EXPIRED",
                            "CONTROL_REVIEW_REFUSED", "PRIVATE_READ_REQUIRED", "PACKAGE_ARCHIVE_REFUSED",
