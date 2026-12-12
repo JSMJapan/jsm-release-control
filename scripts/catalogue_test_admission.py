@@ -15,6 +15,7 @@ from seo_test_pack import IMAGE_ID, IMAGE_MANIFEST, PACK_SHA256
 
 
 ENVIRONMENT = "catalogue-test-once"
+ENVIRONMENT_ID = 30527267963
 WORKFLOW = ".github/workflows/catalogue-test-once.yml"
 OPERATION = "CATALOGUE_APACHE_LOOPBACK_TEST_ONLY"
 CONTROL_ID = 1427965640
@@ -48,6 +49,42 @@ RUNTIME = Build(REPO, CONTROL_ID, False, 451177873, 48984429981,
 PACKAGE = Build(SOURCE_REPO, 1391684716, True, 451179514, 48985268450,
                 "a52988fc080ab86abc92dc8c2b5a3fc77a550fb4", 16621207251,
                 "56b72f0df44cc430bb04b9cb305639e1e4a49b320101ac6777593711317245e6", 34261)
+PUBLIC_SOURCE_SHA = "37a69ef8391886cb8d9fa5d4ead48f23e34aea71"
+
+
+@dataclass(frozen=True)
+class CI:
+    source: Build
+    sha: str
+    workflow: str
+    workflow_id: int
+    run_id: int
+    attempt: int
+    event: str
+    branch: str
+    jobs: tuple
+
+
+# Each row names a job and its allowed (attempt, ID) pairs. The latest jobs
+# endpoint identifies any successful jobs carried forward by GitHub on rerun.
+BASELINE = CI(PACKAGE, "a64e15fbd505ca8dac95e4c034b07ca7468e4786", "ci.yml", 375925411,
+              48779373839, 3, "push", "main", (
+                  ("Тесты", "success", ((3, 150669733928),)),
+                  ("Поиск секретов", "success", ((3, 150669734980), (2, 149987775619), (1, 149965534856))),
+                  ("Тесты компонентов", "success", ((3, 150669735616), (2, 149987853652), (1, 149965534849)))))
+PRIVATE_CI = CI(PACKAGE, PACKAGE.sha, "ci.yml", 375925411, 48985268477, 1, "pull_request",
+                "feat/3398-catalog-test-pack", (
+                    ("Тесты", "success", ((1, 150667263968),)),
+                    ("Поиск секретов", "success", ((1, 150667263721),)),
+                    ("Тесты компонентов", "success", ((1, 150667264040),))))
+PUBLIC_CI = (
+    CI(RUNTIME, PUBLIC_SOURCE_SHA, "catalogue-test-pack-ci.yml", 451177873, 48986907453, 1,
+       "pull_request", "feat/test-apache-catalog-pack", (("fixture", "success", ((1, 150672370412),)),)),
+    CI(RUNTIME, PUBLIC_SOURCE_SHA, "hostinger-readonly-preflight.yml", 411680569, 48986907473, 1,
+       "pull_request", "feat/test-apache-catalog-pack", (
+           ("Offline Hostinger preflight", "success", ((1, 150672371038),)),
+           ("Read-only fixed VPS inventory", "skipped", ((1, 150672525788),)))),
+)
 
 
 class Refused(ValueError):
@@ -89,6 +126,50 @@ def verify_build(get, pin, now):
             "BUILD_ARTIFACT_REFUSED")
 
 
+def ci_paths(ci):
+    run = f"/repos/{ci.source.repository}/actions/runs/{ci.run_id}"
+    attempt = f"{run}/attempts/{ci.attempt}"
+    paths = (run, attempt + "/jobs?per_page=100")
+    return paths + (run + "/jobs?filter=latest&per_page=100",) if ci.attempt > 1 else paths
+
+
+def verified_jobs(response, ci, *, latest):
+    rows = response.get("jobs")
+    expected = {name: (result, ids) for name, result, ids in ci.jobs}
+    require(type(rows) is list and type(response.get("total_count")) is int
+            and response["total_count"] == len(rows) and 0 < len(rows) <= len(expected), "MISSING_CI_JOBS")
+    found = {}
+    for row in rows:
+        name = row.get("name")
+        require(name in expected and name not in found, "UNEXPECTED_CI_JOB")
+        result, ids = expected[name]
+        identity = (row.get("run_attempt"), row.get("id"))
+        require(identity in ids and (latest or identity[0] == ci.attempt)
+                and row.get("run_id") == ci.run_id and row.get("head_sha") == ci.sha
+                and row.get("status") == "completed" and row.get("conclusion") == result, "CI_NOT_ACCEPTED")
+        found[name] = identity
+    if latest:
+        require(found.keys() == expected.keys(), "MISSING_CI_JOBS")
+    return found
+
+
+def verify_ci(get, ci):
+    paths = ci_paths(ci)
+    run = get(paths[0])
+    require(run.get("id") == ci.run_id and run.get("workflow_id") == ci.workflow_id
+            and run.get("path") == ".github/workflows/" + ci.workflow and run.get("run_attempt") == ci.attempt
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and run.get("event") == ci.event and run.get("head_sha") == ci.sha and run.get("head_branch") == ci.branch
+            and all(repo_matches(run.get(k), ci.source.repository, ci.source.repo_id, ci.source.private)
+                    for k in ("repository", "head_repository")), "CI_NOT_ACCEPTED")
+    if ci.attempt == 1:
+        verified_jobs(get(paths[1]), ci, latest=True)
+        return
+    this_attempt = verified_jobs(get(paths[1]), ci, latest=False)
+    effective = verified_jobs(get(paths[2]), ci, latest=True)
+    require({n: i for n, i in effective.items() if i[0] == ci.attempt} == this_attempt, "INCONSISTENT_CI_JOBS")
+
+
 def control_paths(run_id):
     require(type(run_id) is str and re.fullmatch("[1-9][0-9]{0,14}", run_id), "RUN_ID_REFUSED")
     environment = CONTROL + "/environments/" + ENVIRONMENT
@@ -101,7 +182,7 @@ def verify_environment(repo, environment, branches):
     policy_ready(repo, environment, branches)
     require(repo_matches(repo, REPO, CONTROL_ID, False) and owner(repo.get("owner"))
             and environment.get("name") == ENVIRONMENT and type(environment.get("id")) is int
-            and 0 < environment["id"] < 10 ** 18
+            and environment["id"] == ENVIRONMENT_ID
             and any(rule.get("type") == "required_reviewers" and len(rule["reviewers"]) == 1
                     and owner(rule["reviewers"][0]["reviewer"]) for rule in environment["protection_rules"]),
             "CONTROL_ENVIRONMENT_REFUSED")
@@ -152,13 +233,18 @@ def collect(env):
         require((PACK_SHA256, IMAGE_ID, IMAGE_MANIFEST) == RECEIVER_BINDING, "RECEIVER_BINDING_MISMATCH")
         now = datetime.now(timezone.utc)
         run_id = env.get("GITHUB_RUN_ID")
-        control = _GitHubGet((*control_paths(run_id), *build_paths(RUNTIME)), token=env.get("GITHUB_TOKEN"))
+        control = _GitHubGet((*control_paths(run_id), *build_paths(RUNTIME),
+                              *(path for ci in PUBLIC_CI for path in ci_paths(ci))), token=env.get("GITHUB_TOKEN"))
         expires = verify_invocation(control.get_json, env, now)
         verify_build(control.get_json, RUNTIME, now)
+        for ci in PUBLIC_CI:
+            verify_ci(control.get_json, ci)
         token = env.get("STOREFRONT_ACTIONS_READ_TOKEN")
         require(type(token) is str and bool(token), "PRIVATE_READ_REQUIRED")
-        source = _GitHubGet(build_paths(PACKAGE), token=token)
+        source = _GitHubGet((*build_paths(PACKAGE), *ci_paths(PRIVATE_CI), *ci_paths(BASELINE)), token=token)
         verify_build(source.get_json, PACKAGE, now)
+        verify_ci(source.get_json, PRIVATE_CI)
+        verify_ci(source.get_json, BASELINE)
         require(datetime.now(timezone.utc) < expires, "CONTROL_RUN_EXPIRED")
         return {"status": "GITHUB_METADATA_VERIFIED", "execution_authorized": False,
                 "run_id": run_id, "control_sha": env["GITHUB_SHA"], "expires_at": expires.isoformat(),

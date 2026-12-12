@@ -11,7 +11,7 @@ import catalogue_test_admission as admission
 NOW = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
 SHA = "a" * 40
 USER = {"login": "JSMJapan", "id": 327623967}
-DEDICATED_ENVIRONMENT_ID = 817332
+DEDICATED_ENVIRONMENT_ID = 30527267963
 
 
 def repository(pin):
@@ -56,6 +56,41 @@ def invocation():
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_approved_ci_results_require_complete_github_job_provenance(self):
+        for ci in (admission.PRIVATE_CI, *admission.PUBLIC_CI, admission.BASELINE):
+            ref = repository(ci.source)
+            run = {"id": ci.run_id, "workflow_id": ci.workflow_id, "path": ".github/workflows/" + ci.workflow,
+                   "event": ci.event, "head_branch": ci.branch, "head_sha": ci.sha, "run_attempt": ci.attempt,
+                   "repository": ref, "head_repository": ref, "status": "completed", "conclusion": "success"}
+            rows = [{"run_id": ci.run_id, "head_sha": ci.sha, "name": name, "status": "completed",
+                     "conclusion": result, "run_attempt": ids[0][0], "id": ids[0][1]} for name, result, ids in ci.jobs]
+            def listing(rows):
+                return {"total_count": len(rows), "jobs": copy.deepcopy(rows)}
+            paths = admission.ci_paths(ci)
+            records = dict(zip(paths, (run, listing(rows), listing(rows))))
+            admission.verify_ci(records.__getitem__, ci)
+            for idx, key, value in ((0, "head_sha", "a"*40), (0, "run_attempt", 7), (0, "conclusion", "cancelled"),
+                                    (1, "total_count", 0), (1, "jobs", rows + rows)):
+                changed = copy.deepcopy(records)
+                changed[paths[idx]][key] = value
+                with self.subTest(ci=ci.run_id, key=key), self.assertRaises(admission.Refused):
+                    admission.verify_ci(changed.__getitem__, ci)
+            for key, value in (("id", 7), ("head_sha", "a"*40), ("conclusion", "cancelled")):
+                changed = copy.deepcopy(records)
+                changed[paths[1]]["jobs"][0][key] = value
+                with self.assertRaises(admission.Refused):
+                    admission.verify_ci(changed.__getitem__, ci)
+            if ci is admission.BASELINE:
+                # Rerun-only jobs can omit successes carried by GitHub's latest index.
+                effective = copy.deepcopy(rows)
+                for row, (_, _, ids) in zip(effective[1:], ci.jobs[1:]):
+                    row["run_attempt"], row["id"] = ids[1]
+                records[paths[1]], records[paths[2]] = listing(rows[:1]), listing(effective)
+                admission.verify_ci(records.__getitem__, ci)
+                records[paths[2]] = listing(rows)
+                with self.assertRaises(admission.Refused):
+                    admission.verify_ci(records.__getitem__, ci)
+
     def test_only_the_exact_successful_same_repository_build_and_artifact(self):
         for pin in (admission.RUNTIME, admission.PACKAGE):
             evidence = build_evidence(pin)

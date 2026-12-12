@@ -22,7 +22,7 @@ from test_api_readonly_access import PIN_SHA256, private_file
 
 DESTINATION = "jsm-catalogue-test@34.104.157.63"
 COMMAND = "jsm-catalogue-test-once-v1"
-PUBLIC_PR = (admission.REPO, 40, "37a69ef8391886cb8d9fa5d4ead48f23e34aea71")
+PUBLIC_PR = (admission.REPO, 40, admission.PUBLIC_SOURCE_SHA)
 PRIVATE_PR = (admission.SOURCE_REPO, 3401, admission.PACKAGE.sha)
 
 
@@ -39,7 +39,8 @@ REVIEW_PINS = {PUBLIC_PR: (), PRIVATE_PR: ()}
 SAFE_FAILURES = frozenset(("SOURCE_REVIEWS_REQUIRED", "SOURCE_HEAD_CHANGED", "SOURCE_REVIEW_CHANGED",
                            "REGISTRATION_REQUIRED", "CONTROL_ENVIRONMENT_REFUSED", "CONTROL_RUN_EXPIRED",
                            "CONTROL_REVIEW_REFUSED", "PRIVATE_READ_REQUIRED", "PACKAGE_ARCHIVE_REFUSED",
-                           "PACKAGE_MEMBER_REFUSED", "TEST_RECEIPT_REFUSED"))
+                           "PACKAGE_MEMBER_REFUSED", "TEST_RECEIPT_REFUSED", "CI_NOT_ACCEPTED", "MISSING_CI_JOBS",
+                           "INCONSISTENT_CI_JOBS", "UNEXPECTED_CI_JOB"))
 
 
 def registration(env):
