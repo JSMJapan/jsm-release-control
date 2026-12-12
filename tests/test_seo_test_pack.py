@@ -61,6 +61,25 @@ class AdmissionTests(unittest.TestCase):
         self.assertIn("--pull=never", args)
         self.assertNotIn(raw.decode(), " ".join(args))
 
+    def test_containerd_address_is_an_exact_manifest_of_the_same_config(self):
+        raw = encoded(fixture())
+        config = "sha256:" + "7" * 64
+        manifest = receiver.canonical({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config}})
+        manifest_id = "sha256:" + digest(manifest)
+        with patch.object(receiver, "PACK_SHA256", digest(raw)), patch.object(receiver, "IMAGE_ID", config):
+            with patch.object(receiver, "IMAGE_MANIFEST", manifest_id):
+                classic = receiver.receiver_arguments(raw)
+                oci = receiver.receiver_arguments(raw, oci_manifest=manifest)
+                self.assertEqual(classic.index(config), oci.index(manifest_id))
+                self.assertEqual([manifest_id if field == config else field for field in classic], list(oci))
+                with self.assertRaisesRegex(receiver.Refused, "MANIFEST_DIGEST"):
+                    receiver.receiver_arguments(raw, oci_manifest=manifest + b" ")
+                with patch.object(receiver, "IMAGE_ID", "sha256:" + "0" * 64):
+                    with self.assertRaisesRegex(receiver.Refused, "CONFIG_LINK"):
+                        receiver.receiver_arguments(raw, oci_manifest=manifest)
+
     def test_local_child_exposes_only_the_closed_typed_receipt(self):
         expected = receiver.canonical(receiver.PASS)
         good = b"import sys\nprint('synthetic private diagnostic',file=sys.stderr)\nprint(" + repr(expected.decode()).encode() + b")"

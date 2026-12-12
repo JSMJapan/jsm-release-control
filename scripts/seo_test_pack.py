@@ -18,8 +18,9 @@ import tempfile
 
 # Candidate pair for private integration CI. Remote TEST approval, exact
 # artifact provenance and a machine-bound receiver are independently required.
-PACK_SHA256 = "003b1e4f155315b747fa14c650d3e1c0dfef1b84ab6f0514e536bb44262227a3"
+PACK_SHA256 = "ef544c728dd7c20366564533d508292ff5199461240774edb2cfdcad01d9f8ea"
 IMAGE_ID = "sha256:7f6c54fc319de067d33e0825b2f6361f65e3a922a317873fc081bae9e655ebba"
+IMAGE_MANIFEST = "sha256:3fc0ffb876c2b162577a4d1ec1e432e6e00e2ab8370fdb211bc69364206a8228"
 
 ROLES = frozenset(("acceptance", "baseline", "candidate", "fixture", "pages"))
 MAX_PACK_BYTES = 2 * 1024 * 1024
@@ -63,19 +64,33 @@ def admit_pack(raw, expected_digest):
         raise Refused("PACK_SCHEMA_REFUSED") from None
 
 
-def receiver_arguments(raw):
+def receiver_arguments(raw, *, oci_manifest=None):
     """Check pins before any future host call. Pass raw privately via stdin."""
     admit_pack(raw, PACK_SHA256)
     if type(IMAGE_ID) is not str or not re.fullmatch("sha256:[0-9a-f]{64}", IMAGE_ID):
         raise Refused("IMAGE_PIN_REQUIRED")
-    return container_arguments(IMAGE_ID, Path(__file__).read_text(encoding="utf-8"))
+    image = IMAGE_ID
+    if oci_manifest is not None:
+        # Docker's classic store addresses the config. The containerd store
+        # can instead expose this exact manifest as the locally loaded ID.
+        if (type(oci_manifest) is not bytes or not 0 < len(oci_manifest) <= 4096
+                or "sha256:" + hashlib.sha256(oci_manifest).hexdigest() != IMAGE_MANIFEST):
+            raise Refused("IMAGE_MANIFEST_DIGEST_REFUSED")
+        descriptor = json.loads(oci_manifest)
+        if (descriptor.get("schemaVersion") != 2
+                or descriptor.get("mediaType") != "application/vnd.oci.image.manifest.v1+json"
+                or descriptor.get("config", {}).get("mediaType") != "application/vnd.oci.image.config.v1+json"
+                or descriptor["config"].get("digest") != IMAGE_ID):
+            raise Refused("IMAGE_CONFIG_LINK_REFUSED")
+        image = IMAGE_MANIFEST
+    return container_arguments(image, Path(__file__).read_text(encoding="utf-8"))
 
 
 def container_arguments(image_id, worker_source):
     # The lease lives *inside* the container so a disconnected client cannot
     # extend it. Container removal drops its private tmpfs and other descendants.
     return ("/usr/bin/docker", "--host=unix:///var/run/docker.sock", "run",
-            "--rm", "--interactive", "--pull=never", "--network=none", "--ipc=none",
+            "--rm", "--interactive", "--pull=never", "--platform=linux/amd64", "--network=none", "--ipc=none",
             "--read-only", "--user=65534:65534", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
             "--memory-swap=256m", "--cpus=1", "--log-driver=none", "--no-healthcheck",
