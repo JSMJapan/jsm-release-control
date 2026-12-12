@@ -16,10 +16,10 @@ import sys
 import tempfile
 
 
-# Set only from separately reviewed private builder evidence and receiver image.
-# A source merge or a successful read-only vhost probe is not such evidence.
-PACK_SHA256 = None
-IMAGE_ID = None
+# Candidate pair for private integration CI. Remote TEST approval, exact
+# artifact provenance and a machine-bound receiver are independently required.
+PACK_SHA256 = "003b1e4f155315b747fa14c650d3e1c0dfef1b84ab6f0514e536bb44262227a3"
+IMAGE_ID = "sha256:7f6c54fc319de067d33e0825b2f6361f65e3a922a317873fc081bae9e655ebba"
 
 ROLES = frozenset(("acceptance", "baseline", "candidate", "fixture", "pages"))
 MAX_PACK_BYTES = 2 * 1024 * 1024
