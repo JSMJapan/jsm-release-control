@@ -11,6 +11,7 @@ import catalogue_test_admission as admission
 NOW = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
 SHA = "a" * 40
 USER = {"login": "JSMJapan", "id": 327623967}
+DEDICATED_ENVIRONMENT_ID = 817332
 
 
 def repository(pin):
@@ -32,7 +33,7 @@ def build_evidence(pin):
 def invocation():
     pin = admission.RUNTIME
     repo = repository(pin)
-    env_record = {"id": admission.ENVIRONMENT_ID, "name": admission.ENVIRONMENT, "can_admins_bypass": False,
+    env_record = {"id": DEDICATED_ENVIRONMENT_ID, "name": admission.ENVIRONMENT, "can_admins_bypass": False,
                   "protection_rules": [{"type": "required_reviewers", "prevent_self_review": False,
                                         "reviewers": [{"type": "User", "reviewer": USER.copy()}]}],
                   "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
@@ -49,7 +50,8 @@ def invocation():
            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1",
            "GITHUB_ACTOR": "JSMJapan", "GITHUB_TRIGGERING_ACTOR": "JSMJapan", "GITHUB_JOB": "catalogue",
            "GITHUB_WORKFLOW_REF": admission.REPO + "/" + admission.WORKFLOW + "@refs/heads/main",
-           "GITHUB_WORKFLOW_SHA": SHA, "APPROVED_SHA": SHA, "APPROVED_SCOPE": admission.OPERATION}
+           "GITHUB_WORKFLOW_SHA": SHA, "APPROVED_SHA": SHA, "APPROVED_SCOPE": admission.OPERATION,
+           "REGISTERED_ENVIRONMENT_ID": str(DEDICATED_ENVIRONMENT_ID)}
     return env, data
 
 
@@ -75,7 +77,8 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(NOW + admission.MAX_RUN_AGE, admission.verify_invocation(data.__getitem__, env, NOW))
         for key, value in (("APPROVED_SCOPE", "STAGE"), ("GITHUB_RUN_ATTEMPT", "2"),
                            ("APPROVED_SHA", "7"*40), ("GITHUB_EVENT_NAME", "push"),
-                           ("GITHUB_JOB", "install"), ("GITHUB_REF", "refs/heads/fixture")):
+                           ("GITHUB_JOB", "install"), ("GITHUB_REF", "refs/heads/fixture"),
+                           ("REGISTERED_ENVIRONMENT_ID", "17724")):
             with self.subTest(key=key), self.assertRaises(admission.Refused):
                 admission.verify_invocation(data.__getitem__, dict(env, **{key: value}), NOW)
         for now in (NOW - timedelta(seconds=1), NOW + admission.MAX_RUN_AGE):

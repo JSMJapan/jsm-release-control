@@ -8,13 +8,13 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from apache_parity_bridge import _GitHubGet
-from article_test_actions import ENVIRONMENT_ID, REPO, SOURCE_REPO
+from article_test_actions import REPO, SOURCE_REPO
 from eva_test_actions import owner, repo_matches
 from hostinger_preflight import policy_ready
 from seo_test_pack import IMAGE_ID, IMAGE_MANIFEST, PACK_SHA256
 
 
-ENVIRONMENT = "test-api-readonly-access"
+ENVIRONMENT = "catalogue-test-once"
 WORKFLOW = ".github/workflows/catalogue-test-once.yml"
 OPERATION = "CATALOGUE_APACHE_LOOPBACK_TEST_ONLY"
 CONTROL_ID = 1427965640
@@ -97,6 +97,17 @@ def control_paths(run_id):
             CONTROL + "/actions/workflows/" + WORKFLOW.rsplit("/", 1)[1], run, run + "/approvals")
 
 
+def verify_environment(repo, environment, branches):
+    policy_ready(repo, environment, branches)
+    require(repo_matches(repo, REPO, CONTROL_ID, False) and owner(repo.get("owner"))
+            and environment.get("name") == ENVIRONMENT and type(environment.get("id")) is int
+            and 0 < environment["id"] < 10 ** 18
+            and any(rule.get("type") == "required_reviewers" and len(rule["reviewers"]) == 1
+                    and owner(rule["reviewers"][0]["reviewer"]) for rule in environment["protection_rules"]),
+            "CONTROL_ENVIRONMENT_REFUSED")
+    return environment["id"]
+
+
 def verify_invocation(get, env, now):
     sha, run_id = env.get("GITHUB_SHA"), env.get("GITHUB_RUN_ID")
     require(type(sha) is str and re.fullmatch("[a-f0-9]{40}", sha), "CONTROL_SHA_REFUSED")
@@ -108,12 +119,8 @@ def verify_invocation(get, env, now):
              "APPROVED_SHA": sha, "APPROVED_SCOPE": OPERATION}
     require(all(env.get(k) == v for k, v in fixed.items()), "CONTROL_CONTEXT_REFUSED")
     repo, environment, branches, main, flow, run, approvals = (get(p) for p in control_paths(run_id))
-    policy_ready(repo, environment, branches)
-    require(repo_matches(repo, REPO, CONTROL_ID, False) and owner(repo.get("owner"))
-            and environment.get("id") == ENVIRONMENT_ID and environment.get("name") == ENVIRONMENT
-            and any(rule.get("type") == "required_reviewers" and len(rule["reviewers"]) == 1
-                    and owner(rule["reviewers"][0]["reviewer"]) for rule in environment["protection_rules"]),
-            "CONTROL_ENVIRONMENT_REFUSED")
+    environment_id = verify_environment(repo, environment, branches)
+    require(env.get("REGISTERED_ENVIRONMENT_ID") == str(environment_id), "CONTROL_ENVIRONMENT_REFUSED")
     require(main.get("protected") is True and main.get("name") == "main" and main["commit"]["sha"] == sha
             and flow.get("state") == "active" and flow.get("path") == WORKFLOW
             and type(flow.get("id")) is int and run.get("workflow_id") == flow["id"]
@@ -129,7 +136,7 @@ def verify_invocation(get, env, now):
             and owner(approvals[0].get("user")), "CONTROL_REVIEW_REFUSED")
     destinations = approvals[0].get("environments")
     require(type(destinations) is list and len(destinations) == 1
-            and destinations[0].get("id") == ENVIRONMENT_ID and destinations[0].get("name") == ENVIRONMENT,
+            and destinations[0].get("id") == environment_id and destinations[0].get("name") == ENVIRONMENT,
             "CONTROL_REVIEW_REFUSED")
     return created + MAX_RUN_AGE
 

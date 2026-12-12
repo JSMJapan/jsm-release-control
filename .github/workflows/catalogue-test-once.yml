@@ -1,0 +1,69 @@
+name: One registered catalogue Apache TEST
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Reviewed release-control main commit approved by the owner
+        type: string
+        required: true
+      scope:
+        description: Single isolated TEST operation
+        type: choice
+        required: true
+        options:
+          - CATALOGUE_APACHE_LOOPBACK_TEST_ONLY
+permissions: {}
+concurrency:
+  group: registered-catalogue-test-once
+  cancel-in-progress: false
+jobs:
+  registration:
+    if: >-
+      github.repository == 'JSMJapan/jsm-release-control' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' && github.actor == 'JSMJapan' &&
+      github.triggering_actor == 'JSMJapan' && github.run_attempt == 1 &&
+      inputs.approved_sha == github.sha && inputs.scope == 'CATALOGUE_APACHE_LOOPBACK_TEST_ONLY'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      environment: ${{ steps.check.outputs.environment }}
+      environment_id: ${{ steps.check.outputs.environment_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: check
+        name: Verify existing owner-controlled TEST environment and its registered ID
+        env:
+          REGISTERED_ENVIRONMENT_ID: ${{ vars.CATALOGUE_TEST_ONCE_ENVIRONMENT_ID }}
+        run: python3 -I -B scripts/catalogue_test_once.py check-registration
+  catalogue:
+    needs: registration
+    if: needs.registration.outputs.environment == 'catalogue-test-once' && needs.registration.outputs.environment_id != ''
+    environment: ${{ needs.registration.outputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify reviewed artifacts and obtain the single TEST receipt
+        env:
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          APPROVED_SCOPE: ${{ inputs.scope }}
+          REGISTERED_ENVIRONMENT_ID: ${{ needs.registration.outputs.environment_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STOREFRONT_ACTIONS_READ_TOKEN: ${{ secrets.CATALOGUE_STOREFRONT_READ_TOKEN }}
+          CATALOGUE_TEST_ONCE_KNOWN_HOSTS: ${{ secrets.CATALOGUE_TEST_ONCE_KNOWN_HOSTS }}
+          CATALOGUE_TEST_ONCE_SSH_KEY: ${{ secrets.CATALOGUE_TEST_ONCE_SSH_KEY }}
+        run: python3 -I -B scripts/catalogue_test_once.py
