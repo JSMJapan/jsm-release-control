@@ -30,6 +30,17 @@ def fixture(driver=b"pass"):
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_unregistered_public_component_stops_before_reading_input(self):
+        import contextlib
+        import io
+        self.assertIsNone(receiver.PACK_SHA256)
+        with self.assertRaisesRegex(receiver.Refused, "PACK_PIN"):
+            receiver.receiver_arguments(b"synthetic")
+        with patch.object(receiver, "verify_runtime") as runtime, contextlib.redirect_stdout(io.StringIO()) as result:
+            self.assertEqual(receiver.main(), 1)
+        runtime.assert_not_called()
+        self.assertEqual(result.getvalue(), '{"status":"BLOCKED"}\n')
+
     def test_only_exact_bytes_and_exact_roles_are_admitted(self):
         parts = fixture()
         raw = encoded(parts)

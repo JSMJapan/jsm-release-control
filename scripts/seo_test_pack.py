@@ -149,6 +149,8 @@ def run_acceptance(parts):
 
 def main():
     try:
+        if PACK_SHA256 is None:
+            raise Refused("PACK_PIN_REQUIRED")
         verify_runtime()
         parts = admit_pack(sys.stdin.buffer.read(MAX_PACK_BYTES + 1), PACK_SHA256)
         result = run_acceptance(parts)
@@ -157,6 +159,11 @@ def main():
         return 1
     print(canonical(result).decode("ascii"))
     return 0
+
+
+# This public component has no active registration. Synthetic tests set their
+# own fixture value in the disposable copy after loading the module.
+PACK_SHA256 = None
 
 
 if __name__ == "__main__":
