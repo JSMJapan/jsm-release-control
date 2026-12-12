@@ -1,0 +1,56 @@
+name: 'Catalogue TEST pack — disposable receiver checks'
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/catalogue-test-pack-ci.yml'
+      - 'ops/seo-test-pack/**'
+      - 'scripts/seo_test_pack.py'
+      - 'tests/test_seo_test_pack.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/catalogue-test-pack-ci.yml'
+      - 'ops/seo-test-pack/**'
+      - 'scripts/seo_test_pack.py'
+      - 'tests/test_seo_test_pack.py'
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the credential-free Apache runtime on the disposable runner
+        run: docker build --iidfile "$RUNNER_TEMP/catalogue-image-id" ops/seo-test-pack
+      - name: Verify pack admission and run only synthetic input in the isolated container
+        run: |
+          export SYNTHETIC_CATALOGUE_IMAGE="$(cat "$RUNNER_TEMP/catalogue-image-id")"
+          python3 -I -B -m unittest discover -s tests -p 'test_seo_test_pack.py' -v
+      - name: Save the exact public image tested by this job
+        env:
+          REVIEW_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -o pipefail
+          mkdir "$RUNNER_TEMP/catalogue-runtime"
+          cd "$RUNNER_TEMP/catalogue-runtime"
+          image_id="$(cat "$RUNNER_TEMP/catalogue-image-id")"
+          docker image save "$image_id" | gzip -n -1 > runtime.tar.gz
+          archive_sha="$(sha256sum runtime.tar.gz | cut -d' ' -f1)"
+          jq -n --arg image_id "$image_id" --arg archive_sha256 "$archive_sha" \
+            --arg repository "$GITHUB_REPOSITORY" --arg review_head "$REVIEW_HEAD" \
+            --arg checkout_sha "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{version:1, image_id:$image_id, archive_sha256:$archive_sha256, repository:$repository,
+              review_head:$review_head, checkout_sha:$checkout_sha, run_id:$run_id, run_attempt:$run_attempt}' > receipt.json
+      - name: Retain only the tested public runtime and digest receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: catalogue-test-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/catalogue-runtime/
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
