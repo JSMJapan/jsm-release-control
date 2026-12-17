@@ -19,7 +19,9 @@ with its uid and ALL its groups (os.getgrouplist): owner or primary group of an 
    error unless every message is "No such file or directory" (cache files vanishing on a live site).
 2. ACL: a walk of the same trees decoding system.posix_acl_access of every entry and system.posix_acl_default of
    every directory (a default entry is inherited by every new file there); a named user entry for the uid or a named
-   group entry for any of the groups with the write bit is a finding; the ACL mask is ignored (can only over-report).
+   group entry for any of the groups with the write bit is a finding, and in a default ACL also other::w and, when
+   the directory's group is one of the user's groups, group::w (they become the mode of new files); the ACL mask is
+   ignored (can only over-report).
    Chosen over getfacl so the answer does not depend on the acl package and needs no text parsing.
 3. Symlinks leaving the site: the walk does not follow symlinks, but collects every distinct target outside the roots
    (realpath). Each target is then checked by the same rules — permissions included, since find did not see it —
@@ -96,18 +98,23 @@ def mode_writable(info):
     # owner: always (an owner may change the mode); primary group: always (conservative); other groups: with g+w
     return bool(info.st_mode&0o002 or info.st_uid==UID or info.st_gid==user.pw_gid
                 or (info.st_gid in GIDS and info.st_mode&0o020))
-def grants(blob):
-    # system.posix_acl_* version 2: entries <tag u16, perm u16, id u32>; ACL_USER=2, ACL_GROUP=8; write=2
+def grants(blob,default_gid=None):
+    # system.posix_acl_* version 2: entries <tag u16, perm u16, id u32>; ACL_USER=2, ACL_GROUP=8, ACL_GROUP_OBJ=4,
+    # ACL_OTHER=0x20; write=2. In a DEFAULT ACL (default_gid = the directory's group) other::w and, when the
+    # directory's group is one of the user's groups, group::w are inherited by new files as mode bits that the
+    # permission pass cannot see yet (a default other::rw- gives a new file 0646); in an access ACL they are the mode
+    # bits themselves and pass 1 sees them.
     if len(blob)<4 or (len(blob)-4)%8 or struct.unpack_from('<I',blob,0)[0]!=2:
         raise ValueError
     for at in range(4,len(blob),8):
         tag,perm,ident=struct.unpack_from('<HHI',blob,at)
-        if perm&2 and ((tag==2 and ident==UID) or (tag==8 and ident in GIDS)):
+        if perm&2 and ((tag==2 and ident==UID) or (tag==8 and ident in GIDS)
+                       or (default_gid is not None and (tag==0x20 or (tag==4 and default_gid in GIDS)))):
             return True
     return False
-def acl(path,name):
+def acl(path,name,default_gid=None):
     try:
-        return grants(os.getxattr(path,name,follow_symlinks=False)),False
+        return grants(os.getxattr(path,name,follow_symlinks=False),default_gid),False
     except OSError as error:
         return False,error.errno not in (61,95)+GONE  # ENODATA: no ACL; EOPNOTSUPP: file system without ACL
     except (ValueError,struct.error):
@@ -174,7 +181,7 @@ def check_entry(path,info,modes,sink):
     found,bad=acl(path,'system.posix_acl_access')
     sink['acl']=sink['acl'] or found
     if stat.S_ISDIR(info.st_mode):
-        found,more=acl(path,'system.posix_acl_default')
+        found,more=acl(path,'system.posix_acl_default',info.st_gid)
         sink['default'],bad=sink['default'] or found,bad or more
     if bad:
         failed(OSError(5,'acl'))

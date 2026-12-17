@@ -287,6 +287,30 @@ class SiteWriteTest(unittest.TestCase):
         raw, _ = self.run_capsule(xattrs={('back/vendor', 'system.posix_acl_default'): acl(*BASE, (8, 4, FAKE_GID))})
         self.assertEqual(self.status(raw), 'SAFE')  # read only
 
+    def test_default_acl_other_and_group_obj_write(self):
+        # default other::rw- makes every new file 0646 (checked on the kernel by review 2): ATTENTION
+        other_rw = acl((1, 6, 0xFFFFFFFF), (4, 4, 0xFFFFFFFF), (0x20, 6, 0xFFFFFFFF))
+        raw, _ = self.run_capsule(xattrs={('back/vendor', 'system.posix_acl_default'): other_rw})
+        value = json.loads(raw)
+        self.assertEqual((value['acl_default_grants_write'], self.status(raw)), (True, 'ATTENTION'))
+        # the same entries in an ACCESS acl are the mode bits pass 1 already sees: not an ACL finding
+        raw, _ = self.run_capsule(xattrs={'back/vendor': other_rw})
+        self.assertIs(json.loads(raw)['acl_grants_write'], False)
+        group_rw = acl((1, 6, 0xFFFFFFFF), (4, 6, 0xFFFFFFFF), (0x20, 4, 0xFFFFFFFF))
+        runner_gid = os.getgid()  # the folder's group in the test tree
+        raw, _ = self.run_capsule(extra_groups=(runner_gid,),
+                                  xattrs={('back/vendor', 'system.posix_acl_default'): group_rw})
+        self.assertEqual((json.loads(raw)['acl_default_grants_write'], self.status(raw)), (True, 'ATTENTION'))
+        raw, _ = self.run_capsule(xattrs={('back/vendor', 'system.posix_acl_default'): group_rw})
+        self.assertEqual((json.loads(raw)['acl_default_grants_write'], self.status(raw)), (False, 'SAFE'))  # not his group
+        read_only = acl((1, 6, 0xFFFFFFFF), (4, 4, 0xFFFFFFFF), (0x20, 4, 0xFFFFFFFF))
+        raw, _ = self.run_capsule(extra_groups=(runner_gid,),
+                                  xattrs={('back/vendor', 'system.posix_acl_default'): read_only})
+        self.assertEqual(self.status(raw), 'SAFE')
+        raw, _ = self.run_capsule(change=lambda b: self.shared(b),
+                                  xattrs={('outside/shared', 'system.posix_acl_default'): other_rw})
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (True, 'ATTENTION'))
+
     def test_other_file_system_inside_site_is_walked_and_counted(self):
         raw, _ = self.run_capsule(devices={'back/vendor': 987654},
                                   xattrs={'back/vendor/pkg/f.txt': acl(*BASE, (2, 2, FAKE_UID))})
