@@ -41,6 +41,7 @@ SITE_ROOTS = ('/var/www/jsmjapan.com-back', '/var/www/jsmjapan.com-front')
 AUTHORIZED_KEYS = '/home/jsm-inspect/.ssh/authorized_keys'
 INSPECT_KEY = '/etc/jsm-inspect/inspect.key'
 INSPECTOR_DIRS = ('/usr/local/lib/jsm-inspect', '/usr/local/sbin')
+ROOT_UID = 0  # owner expected for root-side files; tests on a non-root runner substitute their own uid
 KEY_COMMAND = ('command="/usr/bin/ionice -c3 /usr/bin/nice -n 19 /usr/bin/timeout -k 5 90 /usr/bin/python3 -I -B '
                '/usr/local/sbin/jsm-inspect",restrict')
 # installed copy -> (public id, pinned source in install.PINS); paths as written by ops/inspect-2946/install.sh
@@ -96,7 +97,7 @@ key=regular(RELEASE_KEY)
 out['release_key_present']=key is not None
 if key is not None:
     out['release_key_mode']='%04o'%stat.S_IMODE(key.st_mode)
-    out['release_key_owner_root']=key.st_uid==0
+    out['release_key_owner_root']=key.st_uid==ROOT_UID
 try:
     user=pwd.getpwnam(USER)
     out['user_present']=True
@@ -116,7 +117,7 @@ if user is not None:
         try:
             with open(AUTHORIZED_KEYS,encoding='ascii') as handle:
                 rows=[r for r in handle.read().splitlines() if r.strip()]
-            out['authorized_keys_ok']=(ak.st_uid==0 and not ak.st_mode&0o022 and len(rows)==1
+            out['authorized_keys_ok']=(ak.st_uid==ROOT_UID and not ak.st_mode&0o022 and len(rows)==1
                                        and re.fullmatch(re.escape(COMMAND)+' '+PUBKEY,rows[0]) is not None)
         except (OSError,UnicodeDecodeError):
             out['authorized_keys_ok']=False
@@ -129,11 +130,11 @@ if user is not None:
             continue
         with open(path,'rb') as handle:
             out['inspector_files'][public]=hashlib.sha256(handle.read()).hexdigest()==digest
-        root_only=root_only and info.st_uid==0 and not info.st_mode&0o022
+        root_only=root_only and info.st_uid==ROOT_UID and not info.st_mode&0o022
     for folder in DIRS:
         try:
             info=os.lstat(folder)
-            root_only=root_only and stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not info.st_mode&0o022
+            root_only=root_only and stat.S_ISDIR(info.st_mode) and info.st_uid==ROOT_UID and not info.st_mode&0o022
         except OSError:
             root_only=False
     out['inspector_files_root_only']=root_only
@@ -174,7 +175,7 @@ def remote_program(nonce):
         raise Refused('FIXED_ABSOLUTE_PATHS_REQUIRED')
     header = (f'VERSION={VERSION!r}\nNONCE={nonce!r}\nUSER={USER!r}\nRELEASE_KEY={RELEASE_KEY!r}\n'
               f'ROOTS={list(SITE_ROOTS)!r}\nCOMMAND={KEY_COMMAND!r}\nAUTHORIZED_KEYS={AUTHORIZED_KEYS!r}\n'
-              f'INSPECT_KEY={INSPECT_KEY!r}\nDIRS={list(INSPECTOR_DIRS)!r}\n'
+              f'INSPECT_KEY={INSPECT_KEY!r}\nDIRS={list(INSPECTOR_DIRS)!r}\nROOT_UID={int(ROOT_UID)}\n'
               f'PUBKEY={install.PUBKEY.pattern!r}\nFIND={FIND_SECONDS!r}\nBUDGET={CAPSULE_BUDGET!r}\n'
               f'BOOLS={list(BOOLS)!r}\nIDS={list(FILE_IDS)!r}\nFILES={json.dumps(files)}\n')
     return (header + CAPSULE).encode('ascii')

@@ -86,6 +86,10 @@ class InspectVerifyTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(self.module.Refused):
                 self.module.collect(self.api()[0], self.context(**{name: value}))
 
+    def test_production_expects_root_owner(self):
+        self.assertEqual(self.module.ROOT_UID, 0)
+        self.assertIn('\nROOT_UID=0\n', self.module.remote_program(NONCE).decode())
+
     def test_capsule_has_no_write_operations(self):
         capsule = self.module.CAPSULE
         for word in ('install', "'mv'", 'chmod', 'chown', 'unlink', 'remove', 'rename', 'mkdir', 'mkdtemp', 'rmtree',
@@ -126,7 +130,7 @@ class InspectVerifyTest(unittest.TestCase):
         paths.update(RELEASE_KEY=str(rk), AUTHORIZED_KEYS=str(ak), INSPECT_KEY=str(ik),
                      SITE_ROOTS=tuple(str(base / r.lstrip('/')) for r in self.module.SITE_ROOTS),
                      INSPECTOR_DIRS=tuple(str(base / d.lstrip('/')) for d in self.module.INSPECTOR_DIRS),
-                     INSTALLED=installed)
+                     INSTALLED=installed, ROOT_UID=os.getuid())
         return paths
 
     def snapshot(self, folder):
