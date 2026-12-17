@@ -9,7 +9,8 @@ policy, admin key, exact host pin, root@EXPECTED_IP, bounded output).
 What crosses to the server: one fixed Python capsule on stdin (python3 -I -B -). It writes NO files: no install,
 mv, chmod, chown, useradd, uninstall, no temporary folder. It only stats/reads root-side state and, after a positive
 control (runuser ... id -u must print the user's uid, otherwise the probes are not run and the answer is not SAFE),
-runs probes as jsm-inspect through runuser: test -r on the release key, sudo -n true, and find -writable over the two
+runs probes as jsm-inspect through runuser: test -r on the release key, sudo -n true (plus, as root, sudo -n -l -U
+jsm-inspect reduced to "has rules: yes/no" and membership in sudo/admin/wheel), and find -writable over the two
 site roots in two time-limited passes — first without node_modules/vendor (quick), then the whole tree including
 them, as install.sh checked it; a timeout in either pass leaves the answer INCOMPLETE, never SAFE. Side effects are limited to what any login does: auth/syslog lines from sshd, runuser
 (PAM session) and sudo (a refused sudo attempt is logged and may be mailed to root by sudo's defaults).
@@ -33,10 +34,10 @@ from hostinger_preflight import Api, REPO  # noqa: E402
 
 VERSION = 'jsm-prod-inspect-verify-v1'
 WORKFLOW = '.github/workflows/prod-inspect-verify-3584.yml'
-SSH_SECONDS = 310
+SSH_SECONDS = 340
 FIND_SECONDS = 60       # pass 1: site without node_modules/vendor (quick answer)
 FULL_FIND_SECONDS = 100  # pass 2: the whole tree as install.sh checked it, node_modules/vendor included
-CAPSULE_BUDGET = 280  # >= 4 short probes x 15 + passwd/id 20 + both finds with their kill margins
+CAPSULE_BUDGET = 300  # >= 5 short probes x 15 + passwd/id 20 + both finds with their kill margins
 # same values as ops/inspect-2946/install.sh (USER_NAME, RELEASE_KEY, BACK, FRONT, COMMAND); a test binds them
 USER = 'jsm-inspect'
 RELEASE_KEY = '/etc/jsm-deploy/release.key'
@@ -56,8 +57,8 @@ INSTALLED = {
 }
 FILE_IDS = tuple(public for public, _ in INSTALLED.values())
 RESULTS = {'CHECKED', 'INCOMPLETE', 'NO_USER', 'NOT_ROOT'}
-BOOLS = ('user_present', 'password_locked', 'only_own_group', 'authorized_keys_ok', 'inspector_files_root_only',
-         'inspect_key_ok', 'site_roots_present', 'release_key_present', 'release_key_owner_root',
+BOOLS = ('user_present', 'password_locked', 'only_own_group', 'admin_group', 'sudo_rules', 'authorized_keys_ok',
+         'inspector_files_root_only', 'inspect_key_ok', 'site_roots_present', 'release_key_present', 'release_key_owner_root',
          'runuser_ok', 'release_key_readable', 'site_writable', 'site_find_timed_out', 'site_full_writable',
          'site_full_find_timed_out', 'sudo_allowed')
 FIELDS = {'version', 'nonce', 'euid', 'result', 'timeouts', 'release_key_mode', 'inspector_files'} | set(BOOLS)
@@ -66,7 +67,7 @@ CAPSULE = r'''import hashlib,json,os,pwd,re,stat,subprocess,time
 START=time.monotonic()
 ENV={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'}
 timeouts=0
-def run(argv,seconds):
+def run(argv,seconds,cap=4096):
     global timeouts
     left=BUDGET-(time.monotonic()-START)
     if left<3:
@@ -75,7 +76,7 @@ def run(argv,seconds):
     try:
         done=subprocess.run(argv,cwd='/',stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                             timeout=min(seconds,left),env=ENV)
-        return done.returncode,done.stdout[:4096]
+        return done.returncode,done.stdout[:cap]
     except subprocess.TimeoutExpired:
         timeouts+=1
         return 'TIMEOUT',b''
@@ -123,7 +124,22 @@ if user is not None:
     fields=text.decode('ascii','replace').split()
     out['password_locked']=(fields[1] in ('L','LK')) if code==0 and len(fields)>1 else None
     code,text=run(['id','-Gn',USER],10)
-    out['only_own_group']=(text.decode('ascii','replace').split()==[USER]) if code==0 else None
+    groups=text.decode('ascii','replace').split() if code==0 else None
+    out['only_own_group']=(groups==[USER]) if groups is not None else None
+    out['admin_group']=bool(set(groups)&{'sudo','admin','wheel'}) if groups is not None else None
+    # root-side view of sudoers: sudo -n true as the user misses narrow NOPASSWD rules (one command) and rules that
+    # need a password; only "has rules: yes/no" is kept, never the rule text
+    code,text=run(['sudo','-n','-l','-U',USER],15,65536)
+    listing=text.decode('utf-8','replace')
+    sudo_missing=code=='MISSING'
+    if sudo_missing:
+        out['sudo_rules']=False  # no sudo binary: nobody can use sudo
+    elif code==0 and re.search(r'^User '+re.escape(USER)+r' may run the following commands on ',listing,re.M):
+        out['sudo_rules']=True
+    elif code==0 and re.search(r'^User '+re.escape(USER)+r' is not allowed to run sudo on ',listing,re.M):
+        out['sudo_rules']=False
+    else:
+        out['sudo_rules']=None
     ak=regular(AUTHORIZED_KEYS)
     if ak is None:
         out['authorized_keys_ok']=False
@@ -162,7 +178,8 @@ if user is not None:
     out['site_roots_present']=roots
     if out['runuser_ok']:
         out['release_key_readable']=yes_no(as_user(['test','-r',RELEASE_KEY],15)[0])
-        out['sudo_allowed']=yes_no(as_user(['sudo','-n','true'],15)[0])
+        code=as_user(['sudo','-n','true'],15)[0]
+        out['sudo_allowed']=False if code==127 and sudo_missing else yes_no(code)
         if roots:
             out['site_writable'],out['site_find_timed_out']=writable(FIND,['(','-name','node_modules','-o','-name',
                                                                            'vendor',')','-prune','-o'])
@@ -219,12 +236,13 @@ def project_remote(raw, nonce):
             raise ValueError()
     except Exception:
         raise Refused('REMOTE_SCHEMA_NONCE_OR_ROOT_REJECTED') from None
-    access = [value[k] for k in ('release_key_readable', 'site_writable', 'site_full_writable', 'sudo_allowed')]
+    access = [value[k] for k in ('release_key_readable', 'site_writable', 'site_full_writable', 'sudo_allowed',
+                                 'sudo_rules', 'admin_group')]
     state = [value[k] for k in ('user_present', 'password_locked', 'only_own_group', 'authorized_keys_ok',
                                 'inspector_files_root_only', 'inspect_key_ok')] + list(files.values())
     if True in access or (value['result'] != 'NOT_ROOT' and False in state):
         status = 'ATTENTION'
-    elif (value['result'] == 'CHECKED' and value['runuser_ok'] is True and access == [False] * 4
+    elif (value['result'] == 'CHECKED' and value['runuser_ok'] is True and access == [False] * 6
           and state == [True] * len(state)):
         status = 'SAFE'
     else:
@@ -248,7 +266,7 @@ def main():
         if len(sys.argv) != 1:
             raise Refused('NO_ARGUMENTS_ACCEPTED')
         signal.signal(signal.SIGALRM, expired)
-        signal.setitimer(signal.ITIMER_REAL, 370)
+        signal.setitimer(signal.ITIMER_REAL, 400)
         result = collect(Api(), os.environ)
         result['verified_at_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
         print(json.dumps(result, sort_keys=True))

@@ -139,7 +139,8 @@ class InspectVerifyTest(unittest.TestCase):
     def run_capsule(self, euid=0, user=True, answers=None, timeouts=(), **tree_args):
         answers = dict({'passwd': (0, b'jsm-inspect L 12/17/2026 -1 -1 -1 -1\n'), 'id': (0, b'jsm-inspect\n'),
                         'test': (1, b''), 'find': (1, b''), 'findall': (1, b''), 'sudo': (1, b''),
-                        'id-u': (0, None)}, **(answers or {}))
+                        'id-u': (0, None), 'sudo-l': (0, b'User jsm-inspect is not allowed to run sudo on vm.\n')},
+                       **(answers or {}))
         seen = []
         with tempfile.TemporaryDirectory() as folder:
             paths = self.tree(folder, **tree_args)
@@ -151,6 +152,11 @@ class InspectVerifyTest(unittest.TestCase):
                     tool = 'find' if '-prune' in argv else 'findall'
                 if argv[0] == 'runuser' and tool == 'id':
                     tool = 'id-u'
+                if argv[0] == 'sudo':
+                    self.assertEqual(argv, ['sudo', '-n', '-l', '-U', 'jsm-inspect'])
+                    tool = 'sudo-l'
+                if answers.get(tool) == 'MISSING':
+                    raise FileNotFoundError(tool)
                 if tool in timeouts:
                     raise subprocess.TimeoutExpired(argv, kw['timeout'])
                 code, out = answers[tool]
@@ -189,6 +195,8 @@ class InspectVerifyTest(unittest.TestCase):
                     'inspector_files_root_only', 'release_key_present', 'release_key_owner_root', 'site_roots_present',
                     'runuser_ok'):
             self.assertIs(value[key], True, key)
+        self.assertIs(value['admin_group'], False)
+        self.assertIs(value['sudo_rules'], False)
         for key in ('release_key_readable', 'site_writable', 'site_find_timed_out', 'site_full_writable',
                     'site_full_find_timed_out', 'sudo_allowed'):
             self.assertIs(value[key], False, key)
@@ -197,7 +205,8 @@ class InspectVerifyTest(unittest.TestCase):
         projected = self.module.project_remote(raw.encode(), NONCE)
         self.assertEqual(projected['status'], 'SAFE')
         tools = [argv for argv, *_ in seen]
-        self.assertEqual([a[0] for a in tools], ['passwd', 'id'] + ['runuser'] * 5)
+        self.assertEqual([a[0] for a in tools], ['passwd', 'id', 'sudo'] + ['runuser'] * 5)
+        tools = tools[1:]  # positions below count the user probes after the root-side sudo -l
         for argv in tools[2:]:
             self.assertEqual(argv[:4], ['runuser', '-u', 'jsm-inspect', '--'])
         self.assertEqual(tools[2][4:], ['id', '-u'])  # positive control first
@@ -216,7 +225,7 @@ class InspectVerifyTest(unittest.TestCase):
 
     def test_find_expression_runs_with_real_find(self):
         _, seen = self.run_capsule()
-        expression = seen[5][0][11:]
+        expression = seen[6][0][11:]
         with tempfile.TemporaryDirectory() as folder:
             for sub in ('node_modules/pkg', 'vendor/lib', 'src'):
                 (Path(folder) / sub).mkdir(parents=True)
@@ -284,6 +293,32 @@ class InspectVerifyTest(unittest.TestCase):
         self.assertEqual((value['site_full_writable'], value['site_full_find_timed_out']), (True, False))
         self.assertFalse(any('-prune' not in a and '/usr/bin/timeout' in a for a, *_ in seen))  # pass 2 skipped
 
+    def test_sudo_seen_from_root_side(self):
+        # sudo -n true as the user misses a narrow NOPASSWD rule; root-side sudo -l -U and the groups catch it
+        rule = (b'Matching Defaults entries for jsm-inspect on vm:\n    env_reset\n\n'
+                b'User jsm-inspect may run the following commands on vm:\n    (root) NOPASSWD: /usr/bin/secret-tool\n')
+        raw, _ = self.run_capsule(answers={'sudo-l': (0, rule)})
+        value = json.loads(raw)
+        self.assertEqual((value['sudo_rules'], value['sudo_allowed']), (True, False))
+        self.assertNotIn('secret-tool', raw)
+        self.assertNotIn('NOPASSWD', raw)
+        self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'ATTENTION')
+        for group in ('sudo', 'admin', 'wheel'):
+            with self.subTest(group=group):
+                raw, _ = self.run_capsule(answers={'id': (0, b'jsm-inspect ' + group.encode() + b'\n')})
+                value = json.loads(raw)
+                self.assertEqual((value['admin_group'], value['only_own_group']), (True, False))
+                self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'ATTENTION')
+        for answer in ((1, b''), (0, b'unexpected\n'), (0, b'User other may run the following commands on vm:\n')):
+            with self.subTest(answer=answer):
+                raw, _ = self.run_capsule(answers={'sudo-l': answer})
+                value = json.loads(raw)
+                self.assertEqual((value['sudo_rules'], value['result']), (None, 'INCOMPLETE'))
+                self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'INCOMPLETE')
+        raw, _ = self.run_capsule(answers={'sudo-l': 'MISSING', 'sudo': (127, b'')})
+        value = json.loads(raw)
+        self.assertEqual((value['sudo_rules'], value['sudo_allowed'], value['result']), (False, False, 'CHECKED'))
+
     def test_capsule_install_state_failures(self):
         raw, _ = self.run_capsule(tamper=True, ak_line='ssh-ed25519 ' + PUB.split(' ', 1)[1],
                                   answers={'passwd': (0, b'jsm-inspect P 12/17/2026\n'), 'id': (0, b'jsm-inspect www-data\n')})
@@ -342,7 +377,7 @@ class InspectVerifyTest(unittest.TestCase):
         self.assertIn('root@' + self.module.install.EXPECTED_IP, command)
         self.assertIn('StrictHostKeyChecking=yes', command)
         self.assertEqual(command[-4:], ['/usr/bin/python3', '-I', '-B', '-'])
-        self.assertLessEqual(self.module.FIND_SECONDS + 15 + self.module.FULL_FIND_SECONDS + 15 + 4 * 15 + 2 * 10,
+        self.assertLessEqual(self.module.FIND_SECONDS + 15 + self.module.FULL_FIND_SECONDS + 15 + 5 * 15 + 2 * 10,
                              self.module.CAPSULE_BUDGET)
         self.assertLess(self.module.CAPSULE_BUDGET, self.module.SSH_SECONDS)
         api, _ = self.api(protected=False)

@@ -18,7 +18,7 @@
       "needs": "offline",
       "if": "github.event_name == 'workflow_dispatch' && github.repository == 'JSMJapan/jsm-release-control' && github.event.repository.private == false && github.actor == 'JSMJapan' && github.triggering_actor == 'JSMJapan' && github.ref == 'refs/heads/main' && github.run_attempt == 1",
       "runs-on": "ubuntu-latest",
-      "timeout-minutes": 8,
+      "timeout-minutes": 9,
       "environment": "apache-parity-bootstrap",
       "steps": [
         {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "with": {"ref": "${{ github.sha }}", "persist-credentials": false}},
