@@ -7,9 +7,11 @@ without a terminal, through the same reviewed admin route as prod_inspect_instal
 policy, admin key, exact host pin, root@EXPECTED_IP, bounded output).
 
 What crosses to the server: one fixed Python capsule on stdin (python3 -I -B -). It writes NO files: no install,
-mv, chmod, chown, useradd, uninstall, no temporary folder. It only stats/reads root-side state and runs three probes
-as jsm-inspect through runuser: test -r on the release key, a pruned and time-limited find -writable over the two
-site roots, and sudo -n true. Side effects are limited to what any login does: auth/syslog lines from sshd, runuser
+mv, chmod, chown, useradd, uninstall, no temporary folder. It only stats/reads root-side state and, after a positive
+control (runuser ... id -u must print the user's uid, otherwise the probes are not run and the answer is not SAFE),
+runs probes as jsm-inspect through runuser: test -r on the release key, sudo -n true, and find -writable over the two
+site roots in two time-limited passes — first without node_modules/vendor (quick), then the whole tree including
+them, as install.sh checked it; a timeout in either pass leaves the answer INCOMPLETE, never SAFE. Side effects are limited to what any login does: auth/syslog lines from sshd, runuser
 (PAM session) and sudo (a refused sudo attempt is logged and may be mailed to root by sudo's defaults).
 
 What comes back (public log): a closed JSON of booleans, fixed codes and the release key's octal mode — no paths,
@@ -31,9 +33,10 @@ from hostinger_preflight import Api, REPO  # noqa: E402
 
 VERSION = 'jsm-prod-inspect-verify-v1'
 WORKFLOW = '.github/workflows/prod-inspect-verify-3584.yml'
-SSH_SECONDS = 200
-FIND_SECONDS = 90
-CAPSULE_BUDGET = 170
+SSH_SECONDS = 310
+FIND_SECONDS = 60       # pass 1: site without node_modules/vendor (quick answer)
+FULL_FIND_SECONDS = 100  # pass 2: the whole tree as install.sh checked it, node_modules/vendor included
+CAPSULE_BUDGET = 280  # >= 4 short probes x 15 + passwd/id 20 + both finds with their kill margins
 # same values as ops/inspect-2946/install.sh (USER_NAME, RELEASE_KEY, BACK, FRONT, COMMAND); a test binds them
 USER = 'jsm-inspect'
 RELEASE_KEY = '/etc/jsm-deploy/release.key'
@@ -55,7 +58,8 @@ FILE_IDS = tuple(public for public, _ in INSTALLED.values())
 RESULTS = {'CHECKED', 'INCOMPLETE', 'NO_USER', 'NOT_ROOT'}
 BOOLS = ('user_present', 'password_locked', 'only_own_group', 'authorized_keys_ok', 'inspector_files_root_only',
          'inspect_key_ok', 'site_roots_present', 'release_key_present', 'release_key_owner_root',
-         'release_key_readable', 'site_writable', 'site_find_timed_out', 'sudo_allowed')
+         'runuser_ok', 'release_key_readable', 'site_writable', 'site_find_timed_out', 'site_full_writable',
+         'site_full_find_timed_out', 'sudo_allowed')
 FIELDS = {'version', 'nonce', 'euid', 'result', 'timeouts', 'release_key_mode', 'inspector_files'} | set(BOOLS)
 
 CAPSULE = r'''import hashlib,json,os,pwd,re,stat,subprocess,time
@@ -85,6 +89,16 @@ def regular(path):
     except OSError:
         return None
     return info if stat.S_ISREG(info.st_mode) else None
+def writable(seconds,prune):
+    global timeouts
+    code,text=as_user(['/usr/bin/timeout','-k','5',str(seconds),'find']+ROOTS+['-xdev']+prune+['-writable','-print',
+                      '-quit'],seconds+15)
+    found=bool(text.strip())
+    if code in (124,137,'TIMEOUT'):
+        if code!='TIMEOUT':
+            timeouts+=1
+        return (True if found else None),True
+    return (found if code in (0,1) else (True if found else None)),False
 def yes_no(code):
     return True if code==0 else False if code==1 else None
 out={b:None for b in BOOLS}
@@ -140,22 +154,22 @@ if user is not None:
     out['inspector_files_root_only']=root_only
     ik=regular(INSPECT_KEY)
     out['inspect_key_ok']=ik is not None and stat.S_IMODE(ik.st_mode)==0o400 and ik.st_uid==user.pw_uid
-    out['release_key_readable']=yes_no(as_user(['test','-r',RELEASE_KEY],15)[0])
+    # positive control: runuser itself fails with exit 1 too, which would look like "cannot read / no sudo / nothing
+    # writable"; the three probes run only if runuser really executes as this user
+    code,text=as_user(['id','-u'],15)
+    out['runuser_ok']=code==0 and text.decode('ascii','replace').strip()==str(user.pw_uid)
     roots=all(os.path.isdir(r) and not os.path.islink(r) for r in ROOTS)
     out['site_roots_present']=roots
-    if roots:
-        code,text=as_user(['/usr/bin/timeout','-k','5',str(FIND)]+['find']+ROOTS+['-xdev','(','-name','node_modules','-o',
-                          '-name','vendor',')','-prune','-o','-writable','-print','-quit'],FIND+15)
-        found=bool(text.strip())
-        if code in (124,137,'TIMEOUT'):
-            out['site_find_timed_out']=True
-            out['site_writable']=True if found else None
-            if code!='TIMEOUT':
-                timeouts+=1
-        else:
-            out['site_find_timed_out']=False
-            out['site_writable']=found if code in (0,1) else (True if found else None)
-    out['sudo_allowed']=yes_no(as_user(['sudo','-n','true'],15)[0])
+    if out['runuser_ok']:
+        out['release_key_readable']=yes_no(as_user(['test','-r',RELEASE_KEY],15)[0])
+        out['sudo_allowed']=yes_no(as_user(['sudo','-n','true'],15)[0])
+        if roots:
+            out['site_writable'],out['site_find_timed_out']=writable(FIND,['(','-name','node_modules','-o','-name',
+                                                                           'vendor',')','-prune','-o'])
+            if out['site_writable'] is True:
+                out['site_full_writable'],out['site_full_find_timed_out']=True,False  # the full tree contains it
+            else:
+                out['site_full_writable'],out['site_full_find_timed_out']=writable(FULL_FIND,[])
 out['timeouts']=timeouts
 if user is None:
     out['result']='NO_USER'
@@ -176,7 +190,7 @@ def remote_program(nonce):
     header = (f'VERSION={VERSION!r}\nNONCE={nonce!r}\nUSER={USER!r}\nRELEASE_KEY={RELEASE_KEY!r}\n'
               f'ROOTS={list(SITE_ROOTS)!r}\nCOMMAND={KEY_COMMAND!r}\nAUTHORIZED_KEYS={AUTHORIZED_KEYS!r}\n'
               f'INSPECT_KEY={INSPECT_KEY!r}\nDIRS={list(INSPECTOR_DIRS)!r}\nROOT_UID={int(ROOT_UID)}\n'
-              f'PUBKEY={install.PUBKEY.pattern!r}\nFIND={FIND_SECONDS!r}\nBUDGET={CAPSULE_BUDGET!r}\n'
+              f'PUBKEY={install.PUBKEY.pattern!r}\nFIND={FIND_SECONDS!r}\nFULL_FIND={FULL_FIND_SECONDS!r}\nBUDGET={CAPSULE_BUDGET!r}\n'
               f'BOOLS={list(BOOLS)!r}\nIDS={list(FILE_IDS)!r}\nFILES={json.dumps(files)}\n')
     return (header + CAPSULE).encode('ascii')
 
@@ -205,12 +219,13 @@ def project_remote(raw, nonce):
             raise ValueError()
     except Exception:
         raise Refused('REMOTE_SCHEMA_NONCE_OR_ROOT_REJECTED') from None
-    access = [value[k] for k in ('release_key_readable', 'site_writable', 'sudo_allowed')]
+    access = [value[k] for k in ('release_key_readable', 'site_writable', 'site_full_writable', 'sudo_allowed')]
     state = [value[k] for k in ('user_present', 'password_locked', 'only_own_group', 'authorized_keys_ok',
                                 'inspector_files_root_only', 'inspect_key_ok')] + list(files.values())
     if True in access or (value['result'] != 'NOT_ROOT' and False in state):
         status = 'ATTENTION'
-    elif value['result'] == 'CHECKED' and access == [False] * 3 and state == [True] * len(state):
+    elif (value['result'] == 'CHECKED' and value['runuser_ok'] is True and access == [False] * 4
+          and state == [True] * len(state)):
         status = 'SAFE'
     else:
         status = 'INCOMPLETE'
@@ -233,7 +248,7 @@ def main():
         if len(sys.argv) != 1:
             raise Refused('NO_ARGUMENTS_ACCEPTED')
         signal.signal(signal.SIGALRM, expired)
-        signal.setitimer(signal.ITIMER_REAL, 260)
+        signal.setitimer(signal.ITIMER_REAL, 370)
         result = collect(Api(), os.environ)
         result['verified_at_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
         print(json.dumps(result, sort_keys=True))

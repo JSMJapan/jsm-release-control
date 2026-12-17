@@ -138,7 +138,8 @@ class InspectVerifyTest(unittest.TestCase):
 
     def run_capsule(self, euid=0, user=True, answers=None, timeouts=(), **tree_args):
         answers = dict({'passwd': (0, b'jsm-inspect L 12/17/2026 -1 -1 -1 -1\n'), 'id': (0, b'jsm-inspect\n'),
-                        'test': (1, b''), 'find': (1, b''), 'sudo': (1, b'')}, **(answers or {}))
+                        'test': (1, b''), 'find': (1, b''), 'findall': (1, b''), 'sudo': (1, b''),
+                        'id-u': (0, None)}, **(answers or {}))
         seen = []
         with tempfile.TemporaryDirectory() as folder:
             paths = self.tree(folder, **tree_args)
@@ -146,10 +147,15 @@ class InspectVerifyTest(unittest.TestCase):
             def fake_run(argv, **kw):
                 seen.append((argv, kw['cwd'], kw['env'], kw['stdin']))
                 tool = argv[4] if argv[0] == 'runuser' else argv[0]
-                tool = 'find' if tool == '/usr/bin/timeout' else tool
+                if tool == '/usr/bin/timeout':
+                    tool = 'find' if '-prune' in argv else 'findall'
+                if argv[0] == 'runuser' and tool == 'id':
+                    tool = 'id-u'
                 if tool in timeouts:
                     raise subprocess.TimeoutExpired(argv, kw['timeout'])
                 code, out = answers[tool]
+                if out is None:
+                    out = b'%d\n' % os.lstat(paths['INSPECT_KEY']).st_uid
                 return subprocess.CompletedProcess(argv, code, out, b'')
 
             def fake_user(name):
@@ -180,31 +186,37 @@ class InspectVerifyTest(unittest.TestCase):
         self.assertEqual(value['release_key_mode'], '0600')
         self.assertEqual(value['inspector_files'], dict.fromkeys(self.module.FILE_IDS, True))
         for key in ('user_present', 'password_locked', 'only_own_group', 'authorized_keys_ok', 'inspect_key_ok',
-                    'inspector_files_root_only', 'release_key_present', 'release_key_owner_root', 'site_roots_present'):
+                    'inspector_files_root_only', 'release_key_present', 'release_key_owner_root', 'site_roots_present',
+                    'runuser_ok'):
             self.assertIs(value[key], True, key)
-        for key in ('release_key_readable', 'site_writable', 'site_find_timed_out', 'sudo_allowed'):
+        for key in ('release_key_readable', 'site_writable', 'site_find_timed_out', 'site_full_writable',
+                    'site_full_find_timed_out', 'sudo_allowed'):
             self.assertIs(value[key], False, key)
         self.assertNotIn('secret-not-forwarded', raw)
         self.assertNotIn('/', raw)  # no paths in the answer
         projected = self.module.project_remote(raw.encode(), NONCE)
         self.assertEqual(projected['status'], 'SAFE')
         tools = [argv for argv, *_ in seen]
-        self.assertEqual([a[0] for a in tools], ['passwd', 'id', 'runuser', 'runuser', 'runuser'])
+        self.assertEqual([a[0] for a in tools], ['passwd', 'id'] + ['runuser'] * 5)
         for argv in tools[2:]:
             self.assertEqual(argv[:4], ['runuser', '-u', 'jsm-inspect', '--'])
-        find = tools[3]
+        self.assertEqual(tools[2][4:], ['id', '-u'])  # positive control first
+        find = tools[5]
         self.assertEqual(find[4:8], ['/usr/bin/timeout', '-k', '5', str(self.module.FIND_SECONDS)])
         self.assertEqual(find[8], 'find')
         self.assertEqual(find[11:], ['-xdev', '(', '-name', 'node_modules', '-o', '-name', 'vendor', ')', '-prune',
                                      '-o', '-writable', '-print', '-quit'])
+        full = tools[6]
+        self.assertEqual(full[4:8], ['/usr/bin/timeout', '-k', '5', str(self.module.FULL_FIND_SECONDS)])
+        self.assertEqual(full[11:], ['-xdev', '-writable', '-print', '-quit'])  # no prune: node_modules/vendor included
         self.assertEqual(tools[4][4:], ['sudo', '-n', 'true'])
-        self.assertEqual(tools[2][4:6], ['test', '-r'])
+        self.assertEqual(tools[3][4:6], ['test', '-r'])
         for _, cwd, env, stdin in seen:
             self.assertEqual((cwd, env['LC_ALL'], stdin), ('/', 'C', subprocess.DEVNULL))
 
     def test_find_expression_runs_with_real_find(self):
         _, seen = self.run_capsule()
-        expression = seen[3][0][11:]
+        expression = seen[5][0][11:]
         with tempfile.TemporaryDirectory() as folder:
             for sub in ('node_modules/pkg', 'vendor/lib', 'src'):
                 (Path(folder) / sub).mkdir(parents=True)
@@ -237,6 +249,40 @@ class InspectVerifyTest(unittest.TestCase):
         self.assertEqual((value['site_find_timed_out'], value['site_writable'], value['result']), (True, None, 'INCOMPLETE'))
         raw, _ = self.run_capsule(answers={'find': (124, b'/x\n')})
         self.assertIs(json.loads(raw)['site_writable'], True)  # found before the limit: still a finding
+
+    def test_runuser_failure_is_never_safe(self):
+        # runuser itself failing returns 1, like "cannot read / no sudo / nothing found": must not become SAFE
+        for control in ((1, b''), (0, b'4294967294\n'), (0, b''), (127, b'')):
+            with self.subTest(control=control):
+                raw, seen = self.run_capsule(answers={'id-u': control})
+                value = json.loads(raw)
+                self.assertIs(value['runuser_ok'], False)
+                for key in ('release_key_readable', 'site_writable', 'site_full_writable', 'sudo_allowed'):
+                    self.assertIsNone(value[key], key)
+                self.assertEqual(value['result'], 'INCOMPLETE')
+                self.assertEqual(len([a for a, *_ in seen if a[0] == 'runuser']), 1)  # probes not run
+                self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'INCOMPLETE')
+        good = json.loads(self.answer())
+        forged = json.dumps(dict(good, runuser_ok=None)).encode()
+        self.assertNotEqual(self.module.project_remote(forged, NONCE)['status'], 'SAFE')
+
+    def test_full_tree_pass_covers_node_modules_and_vendor(self):
+        raw, _ = self.run_capsule(answers={'findall': (0, b'/site/vendor/pkg/w.php\n')})
+        value = json.loads(raw)
+        self.assertEqual((value['site_writable'], value['site_full_writable']), (False, True))
+        self.assertNotIn('vendor', raw)
+        self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'ATTENTION')
+        for case in ({'answers': {'findall': (124, b'')}}, {'timeouts': ('findall',)}):
+            with self.subTest(case=case):
+                raw, _ = self.run_capsule(**case)
+                value = json.loads(raw)
+                self.assertEqual((value['site_writable'], value['site_full_writable'], value['site_full_find_timed_out'],
+                                  value['result']), (False, None, True, 'INCOMPLETE'))
+                self.assertEqual(self.module.project_remote(raw.encode(), NONCE)['status'], 'INCOMPLETE')
+        raw, seen = self.run_capsule(answers={'find': (0, b'/site/src/w.php\n')})
+        value = json.loads(raw)
+        self.assertEqual((value['site_full_writable'], value['site_full_find_timed_out']), (True, False))
+        self.assertFalse(any('-prune' not in a and '/usr/bin/timeout' in a for a, *_ in seen))  # pass 2 skipped
 
     def test_capsule_install_state_failures(self):
         raw, _ = self.run_capsule(tamper=True, ak_line='ssh-ed25519 ' + PUB.split(' ', 1)[1],
@@ -296,7 +342,8 @@ class InspectVerifyTest(unittest.TestCase):
         self.assertIn('root@' + self.module.install.EXPECTED_IP, command)
         self.assertIn('StrictHostKeyChecking=yes', command)
         self.assertEqual(command[-4:], ['/usr/bin/python3', '-I', '-B', '-'])
-        self.assertLess(self.module.FIND_SECONDS + 15, self.module.CAPSULE_BUDGET)
+        self.assertLessEqual(self.module.FIND_SECONDS + 15 + self.module.FULL_FIND_SECONDS + 15 + 4 * 15 + 2 * 10,
+                             self.module.CAPSULE_BUDGET)
         self.assertLess(self.module.CAPSULE_BUDGET, self.module.SSH_SECONDS)
         api, _ = self.api(protected=False)
         with patch.object(self.module.transport, 'PIN_SHA256', pin), self.assertRaises(self.module.Refused):
