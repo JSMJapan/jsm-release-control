@@ -20,8 +20,12 @@ with its uid and ALL its groups (os.getgrouplist): owner or primary group of an 
 2. ACL: a walk of the same trees decoding system.posix_acl_access of every entry and system.posix_acl_default of
    every directory (a default entry is inherited by every new file there); a named user entry for the uid or a named
    group entry for any of the groups with the write bit is a finding; the ACL mask is ignored (can only over-report).
-   Chosen over getfacl so the answer does not depend on the acl package and needs no text parsing. Symlinks are not
-   followed; whether any of them points outside the site roots is reported (symlinks_leave_site) as information.
+   Chosen over getfacl so the answer does not depend on the acl package and needs no text parsing.
+3. Symlinks leaving the site: the walk does not follow symlinks, but collects every distinct target outside the roots
+   (realpath). Each target is then checked by the same rules — permissions included, since find did not see it —
+   a directory target with its whole tree (symlinks inside it are not followed again), plus every parent of every
+   target up to /. A dangling target counts if its nearest existing parent lets the user add an entry (sticky or not). More than MAX_TARGETS targets, an error or a
+   timeout gives external_writable null and INCOMPLETE; a finding gives ATTENTION.
 
 Any timeout or error leaves that part as null and the answer INCOMPLETE; a finding gives ATTENTION; only "all parts
 finished, nothing found" gives SAFE. The public log carries booleans, codes and counts only — never paths.
@@ -41,7 +45,7 @@ from prod_inspect_install_2946 import Refused, transport  # noqa: E402
 from prod_inspect_verify_3584 import SITE_ROOTS, USER  # noqa: E402
 from hostinger_preflight import Api, REPO  # noqa: E402
 
-VERSION = 'jsm-prod-inspect-site-write-v2'
+VERSION = 'jsm-prod-inspect-site-write-v3'
 WORKFLOW = '.github/workflows/prod-inspect-site-write-3584.yml'
 PERM_SECONDS = 420      # pass 1, find
 ACL_SECONDS = 420       # pass 2, ACL walk
@@ -51,8 +55,9 @@ OVERALL_SECONDS = 960   # job timeout in the workflow is 20 minutes
 RESULTS = {'CHECKED', 'INCOMPLETE', 'NO_USER', 'NOT_ROOT'}
 BOOLS = ('user_present', 'site_roots_present', 'perm_writable', 'perm_find_timed_out', 'acl_grants_write',
          'acl_default_grants_write', 'acl_scan_timed_out', 'acl_scan_errors', 'parents_writable',
-         'symlinks_leave_site')
-COUNTS = ('acl_entries_scanned', 'groups', 'other_fs_dirs')
+         'symlinks_leave_site', 'external_writable', 'external_limit_hit')
+COUNTS = ('acl_entries_scanned', 'groups', 'other_fs_dirs', 'external_targets')
+MAX_TARGETS = 100  # distinct symlink targets outside the site that are checked; more gives INCOMPLETE
 FIELDS = {'version', 'nonce', 'euid', 'result'} | set(BOOLS) | set(COUNTS)
 
 CAPSULE = r'''import json,os,pwd,stat,struct,subprocess,time
@@ -107,25 +112,30 @@ def acl(path,name):
         return False,error.errno not in (61,95)+GONE  # ENODATA: no ACL; EOPNOTSUPP: file system without ACL
     except (ValueError,struct.error):
         return False,True
-# parents of the roots up to /: whoever can write there can move the site root aside
-hit,bad=False,False
-parents=set()
-for root in ROOTS:
-    folder=os.path.dirname(root)
+def chain(path):
+    folders=[]
+    folder=os.path.dirname(path)
     while True:
-        parents.add(folder)
+        folders.append(folder)
         if folder=='/':
-            break
+            return folders
         folder=os.path.dirname(folder)
-for folder in sorted(parents):
-    try:
-        info=os.lstat(folder)
-        # a sticky directory (like /tmp) lets others add entries, but not move entries they do not own
-        hit=hit or info.st_uid==UID or (mode_writable(info) and not info.st_mode&stat.S_ISVTX)
-    except OSError:
-        bad=True
-    found,problem=acl(folder,'system.posix_acl_access')
-    hit,bad=hit or found,bad or problem
+def parents_check(folders):
+    # whoever can write into a parent can move the entry below it aside; a sticky directory (like /tmp) lets others
+    # add entries, but not move entries they do not own
+    hit,bad=False,False
+    for folder in sorted(set(folders)):
+        try:
+            info=os.lstat(folder)
+            hit=hit or info.st_uid==UID or (mode_writable(info) and not info.st_mode&stat.S_ISVTX)
+        except OSError as error:
+            bad=bad or error.errno not in GONE  # a missing folder above a dangling target: its parent decides
+            continue
+        found,problem=acl(folder,'system.posix_acl_access')
+        hit,bad=hit or found,bad or problem
+    return hit,bad
+# parents of the roots up to /
+hit,bad=parents_check([f for r in ROOTS for f in chain(r)])
 out['parents_writable']=True if hit else (None if bad else False)
 # pass 1: permissions and ownership with find, whole tree, other file systems inside the site included
 expr=['(','-perm','-0002','-o','-uid',str(UID),'-o','-gid',str(user.pw_gid)]
@@ -146,19 +156,34 @@ except OSError:
     code,found,vanished='MISSING',False,False
 out['perm_find_timed_out']=code in (124,137,'TIMEOUT')
 out['perm_writable']=True if found else (False if code==0 or vanished else None)
-# pass 2: access ACLs on every entry and default ACLs on every directory; same trees, symlinks not followed
+# pass 2: access ACLs on every entry and default ACLs on every directory; same trees, symlinks not followed.
+# Symlinks whose target lies outside the site roots are collected; afterwards each target is checked with the same
+# rules (and permissions, since find did not see it), a directory target with its whole tree, plus the target's
+# parents up to /. Symlinks inside an outside tree are not followed again (one level). Too many targets: INCOMPLETE.
 deadline=START+min(BUDGET,(time.monotonic()-START)+ACL)
-hit,hit_default,errors,timed,count,other,outside=False,False,False,False,0,0,False
+errors,timed,count,other=False,False,0,0
+targets=set()
+inside=[os.path.realpath(r) for r in ROOTS]
 def failed(error):
     global errors
     if error.errno not in GONE:
         errors=True
-inside=[os.path.realpath(r) for r in ROOTS]
-for root in ROOTS:
+def check_entry(path,info,modes,sink):
+    if modes and mode_writable(info):
+        sink['mode']=True
+    found,bad=acl(path,'system.posix_acl_access')
+    sink['acl']=sink['acl'] or found
+    if stat.S_ISDIR(info.st_mode):
+        found,more=acl(path,'system.posix_acl_default')
+        sink['default'],bad=sink['default'] or found,bad or more
+    if bad:
+        failed(OSError(5,'acl'))
+def walk(root,modes,collect,sink):
+    global timed,count,other
     for folder,dirs,files in os.walk(root,onerror=failed):
         if time.monotonic()>deadline:
             timed=True
-            break
+            return
         try:
             device=os.lstat(folder).st_dev
         except OSError as error:
@@ -173,30 +198,65 @@ for root in ROOTS:
                 failed(error)
                 continue
             if stat.S_ISLNK(info.st_mode):
-                target=os.path.realpath(path)
-                outside=outside or not any(target==r or target.startswith(r+'/') for r in inside)
+                if collect:
+                    target=os.path.realpath(path)
+                    if not any(target==r or target.startswith(r+'/') for r in inside):
+                        targets.add(target)
                 continue
             if stat.S_ISDIR(info.st_mode) and info.st_dev!=device:
-                other+=1  # a mount point inside the site: walked as well, counted for the log
-            found,bad=acl(path,'system.posix_acl_access')
-            hit,errors=hit or found,errors or bad
-            if stat.S_ISDIR(info.st_mode):
-                found,bad=acl(path,'system.posix_acl_default')
-                hit_default,errors=hit_default or found,errors or bad
-        if hit or hit_default:
-            break
-    if timed or hit or hit_default:
+                other+=1  # a mount point: walked as well, counted for the log
+            check_entry(path,info,modes,sink)
+        if any(sink.values()):
+            return
+site={'mode':False,'acl':False,'default':False}
+for root in ROOTS:
+    walk(root,False,True,site)
+    if timed or any(site.values()):
         break
+out['symlinks_leave_site']=bool(targets)
+out['external_targets']=min(len(targets),10**6)
+out['external_limit_hit']=len(targets)>MAX_TARGETS
+outer={'mode':False,'acl':False,'default':False}
+outer_bad=out['external_limit_hit']
+if targets and not outer_bad and not timed and not any(site.values()):
+    hit,bad=parents_check([f for t in targets for f in chain(t)])
+    outer['mode'],outer_bad=hit,bad
+    for target in sorted(targets):
+        if any(outer.values()) or timed:
+            break
+        try:
+            info=os.lstat(target)
+        except OSError as error:
+            if error.errno not in GONE:
+                outer_bad=True
+                continue
+            # dangling: whoever can add an entry to its nearest existing parent can create it; a sticky directory
+            # does not prevent creating a new entry, so the sticky exception does not apply here
+            folder=os.path.dirname(target)
+            while not os.path.isdir(folder):
+                folder=os.path.dirname(folder)
+            try:
+                found=mode_writable(os.lstat(folder))
+            except OSError:
+                found,outer_bad=False,True
+            more,problem=acl(folder,'system.posix_acl_access')
+            outer['mode'],outer_bad=outer['mode'] or found or more,outer_bad or problem
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            walk(target,True,False,outer)
+        else:
+            check_entry(target,info,True,outer)
 out['acl_entries_scanned']=count
 out['other_fs_dirs']=other
-out['symlinks_leave_site']=outside
 out['acl_scan_timed_out']=timed
 out['acl_scan_errors']=errors
 unknown=timed or errors
-out['acl_grants_write']=True if hit else (None if unknown else False)
-out['acl_default_grants_write']=True if hit_default else (None if unknown else False)
+out['acl_grants_write']=True if site['acl'] else (None if unknown else False)
+out['acl_default_grants_write']=True if site['default'] else (None if unknown else False)
+out['external_writable']=(True if any(outer.values()) else
+                          None if (outer_bad or unknown) and targets else False)
 complete=all(out[k] is not None for k in ('perm_writable','acl_grants_write','acl_default_grants_write',
-                                           'parents_writable'))
+                                           'parents_writable','external_writable'))
 finish('CHECKED' if complete else 'INCOMPLETE')
 '''
 
@@ -208,7 +268,7 @@ def remote_program(nonce):
         raise Refused('FIXED_ABSOLUTE_PATHS_REQUIRED')
     header = (f'VERSION={VERSION!r}\nNONCE={nonce!r}\nUSER={USER!r}\nROOTS={list(SITE_ROOTS)!r}\n'
               f'PERM={PERM_SECONDS!r}\nACL={ACL_SECONDS!r}\nBUDGET={CAPSULE_BUDGET!r}\nBOOLS={list(BOOLS)!r}\n'
-              f'COUNTS={list(COUNTS)!r}\n')
+              f'COUNTS={list(COUNTS)!r}\nMAX_TARGETS={MAX_TARGETS!r}\n')
     return (header + CAPSULE).encode('ascii')
 
 
@@ -231,10 +291,11 @@ def project_remote(raw, nonce):
             raise ValueError()
     except Exception:
         raise Refused('REMOTE_SCHEMA_NONCE_OR_ROOT_REJECTED') from None
-    findings = [value[k] for k in ('perm_writable', 'acl_grants_write', 'acl_default_grants_write', 'parents_writable')]
+    findings = [value[k] for k in ('perm_writable', 'acl_grants_write', 'acl_default_grants_write', 'parents_writable',
+                                   'external_writable')]
     if True in findings or value['user_present'] is False:
         status = 'ATTENTION'
-    elif value['result'] == 'CHECKED' and findings == [False] * 4:
+    elif value['result'] == 'CHECKED' and findings == [False] * 5:
         status = 'SAFE'
     else:
         status = 'INCOMPLETE'

@@ -188,6 +188,8 @@ class SiteWriteTest(unittest.TestCase):
                          (False, False, False))
         self.assertEqual((value['acl_default_grants_write'], value['parents_writable'], value['symlinks_leave_site']),
                          (False, False, False))
+        self.assertEqual((value['external_writable'], value['external_limit_hit'], value['external_targets']),
+                         (False, False, 0))
         self.assertEqual((value['groups'], value['other_fs_dirs']), (1, 0))
         self.assertEqual(value['acl_entries_scanned'], 2 * (1 + 5 + 3 + 1))  # roots, dirs, files, symlinks
         self.assertEqual(self.status(raw), 'SAFE')
@@ -303,11 +305,76 @@ class SiteWriteTest(unittest.TestCase):
         raw, _ = self.run_capsule(change=lambda b: b.chmod(0o1777))  # sticky like /tmp: cannot rename the roots
         self.assertEqual((json.loads(raw)['parents_writable'], self.status(raw)), (False, 'SAFE'))
 
-    def test_symlink_leaving_site_is_reported_not_followed(self):
-        raw, _ = self.run_capsule(change=lambda b: (b / 'front/src/out').symlink_to('/etc'))
+    def shared(self, base, mode=0o755, files=(('a.txt', 0o644),)):
+        out = base / 'outside/shared'
+        out.mkdir(parents=True)
+        for name, fmode in files:
+            (out / name).write_text('x')
+            (out / name).chmod(fmode)
+        out.chmod(mode)
+        (base / 'outside').chmod(0o755)
+        (base / 'back/src/uploads').symlink_to(out)
+        return out
+
+    def test_symlink_targets_outside_site_are_checked(self):
+        raw, _ = self.run_capsule(change=lambda b: self.shared(b))
         value = json.loads(raw)
-        self.assertEqual((value['symlinks_leave_site'], self.status(raw)), (True, 'SAFE'))
-        self.assertEqual(value['acl_entries_scanned'], 21)  # the link itself, nothing under /etc
+        self.assertEqual((value['symlinks_leave_site'], value['external_targets'], value['external_writable']),
+                         (True, 1, False))
+        self.assertEqual(value['acl_entries_scanned'], 21 + 2)  # the link, then the outside folder and its file
+        self.assertEqual(self.status(raw), 'SAFE')
+        for name, change in (
+                ('o+w file in target', lambda b: self.shared(b, files=(('a.txt', 0o666),))),
+                ('o+w target dir', lambda b: self.shared(b, mode=0o777)),
+                ('o+w parent of target', lambda b: (self.shared(b), (b / 'outside').chmod(0o777))),
+                ('file target', lambda b: ((b / 'f').write_text('x'), (b / 'f').chmod(0o666),
+                                           (b / 'front/src/one').symlink_to(b / 'f')))):
+            with self.subTest(name=name):
+                raw, _ = self.run_capsule(change=change)
+                value = json.loads(raw)
+                self.assertIs(value['external_writable'], True)
+                self.assertEqual(self.status(raw), 'ATTENTION')
+        raw, _ = self.run_capsule(change=lambda b: self.shared(b),
+                                  xattrs={('outside/shared', 'system.posix_acl_default'): acl(*BASE, (2, 7, FAKE_UID))})
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (True, 'ATTENTION'))
+        raw, _ = self.run_capsule(change=lambda b: self.shared(b),
+                                  xattrs={'outside/shared/a.txt': acl(*BASE, (8, 2, FAKE_GID))})
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (True, 'ATTENTION'))
+        raw, _ = self.run_capsule(change=lambda b: self.shared(b), xattrs={'outside/shared/a.txt': OSError(5, 'io')})
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (None, 'INCOMPLETE'))
+
+    def test_symlinks_inside_outside_tree_are_not_followed(self):
+        def change(b):
+            out = self.shared(b)
+            (out / 'etc').symlink_to('/etc')
+        raw, _ = self.run_capsule(change=change)
+        value = json.loads(raw)
+        self.assertEqual((value['acl_entries_scanned'], value['external_targets'], self.status(raw)), (21 + 3, 1, 'SAFE'))
+
+    def test_dangling_target_counts_by_its_parent(self):
+        def dangling(mode):
+            def change(b):
+                (b / 'outside').mkdir()
+                (b / 'outside').chmod(mode)
+                (b / 'back/src/cache').symlink_to(b / 'outside/missing/deeper')
+            return change
+        raw, _ = self.run_capsule(change=dangling(0o755))
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (False, 'SAFE'))
+        raw, _ = self.run_capsule(change=dangling(0o1777))  # sticky does not stop creating a new entry
+        self.assertEqual((json.loads(raw)['external_writable'], self.status(raw)), (True, 'ATTENTION'))
+
+    def test_too_many_targets_is_incomplete(self):
+        def change(b):
+            for i in range(3):
+                (b / f'o{i}').mkdir()
+                (b / f'o{i}').chmod(0o755)
+                (b / f'front/src/l{i}').symlink_to(b / f'o{i}')
+        with patch.object(self.module, 'MAX_TARGETS', 2):
+            raw, _ = self.run_capsule(change=change)
+        value = json.loads(raw)
+        self.assertEqual((value['external_targets'], value['external_limit_hit'], value['external_writable']),
+                         (3, True, None))
+        self.assertEqual(self.status(raw), 'INCOMPLETE')
 
     def test_no_user_not_root_missing_roots(self):
         raw, seen = self.run_capsule(user=False)
@@ -343,7 +410,7 @@ class SiteWriteTest(unittest.TestCase):
         self.assertEqual(self.module.project_remote(self.answer(result='INCOMPLETE'), NONCE)['status'], 'INCOMPLETE')
         for raw in (self.answer(nonce='c' * 32), self.answer(euid=1), self.answer(result='/etc/passwd'),
                     self.answer(extra='PRIVATE'), self.answer(perm_writable='PRIVATE'), self.answer(acl_entries_scanned=-1),
-                    self.answer(acl_entries_scanned='PRIVATE'), self.answer(groups=True), self.answer(other_fs_dirs=-2),
+                    self.answer(acl_entries_scanned='PRIVATE'), self.answer(groups=True), self.answer(other_fs_dirs=-2), self.answer(external_writable=0),
                     self.answer(parents_writable='PRIVATE'), b'PRIVATE\n' + good,
                     good.replace(b'"euid": 0', b'"euid": 1, "euid": 0'), b'x' * 5000):
             with self.subTest(raw=raw[:60]), self.assertRaises(self.module.Refused) as error:
