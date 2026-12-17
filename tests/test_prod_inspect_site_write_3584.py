@@ -107,7 +107,7 @@ class SiteWriteTest(unittest.TestCase):
         return base, tuple(roots)
 
     def run_capsule(self, change=None, euid=0, user=True, xattrs=None, find_answer=None, acl_seconds=None,
-                    uid=FAKE_UID, gid=FAKE_GID):
+                    uid=FAKE_UID, gid=FAKE_GID, extra_groups=(), devices=None):
         seen = []
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as folder:
@@ -122,19 +122,22 @@ class SiteWriteTest(unittest.TestCase):
                 if find_answer is not None:
                     if find_answer == 'TIMEOUT':
                         raise subprocess.TimeoutExpired(argv, kw['timeout'])
-                    return subprocess.CompletedProcess(argv, find_answer[0], find_answer[1], b'')
+                    code, out, err = (tuple(find_answer) + (b'',))[:3]
+                    return subprocess.CompletedProcess(argv, code, out, err)
                 return real_run(argv, **kw)
 
             def fake_user(name):
                 if not user or name != self.module.USER:
                     raise KeyError(name)
                 return types.SimpleNamespace(pw_uid=uid, pw_gid=gid)
-            real_getxattr = os.getxattr
+            real_getxattr, real_lstat = os.getxattr, os.lstat
 
             def fake_getxattr(path, attr, follow_symlinks=True):
-                self.assertEqual((attr, follow_symlinks), ('system.posix_acl_access', False))
-                for suffix, blob in (xattrs or {}).items():
-                    if str(path).endswith(suffix):
+                self.assertFalse(follow_symlinks)
+                self.assertIn(attr, ('system.posix_acl_access', 'system.posix_acl_default'))
+                for key, blob in (xattrs or {}).items():
+                    suffix, name = key if isinstance(key, tuple) else (key, 'system.posix_acl_access')
+                    if str(path).endswith(suffix) and attr == name:
                         if isinstance(blob, OSError):
                             raise blob
                         return blob
@@ -142,6 +145,15 @@ class SiteWriteTest(unittest.TestCase):
                     return real_getxattr(path, attr, follow_symlinks=False)
                 except OSError as error:
                     raise OSError(61, 'no data') from error
+
+            def fake_lstat(path, *a, **kw):
+                info = real_lstat(path, *a, **kw)
+                for part, device in (devices or {}).items():
+                    if part in str(path):
+                        values = list(info[:10])
+                        values[2] = device
+                        return os.stat_result(values)
+                return info
             before = sorted((str(p), p.lstat().st_mode) for p in base.rglob('*'))
             out = io.StringIO()
             with contextlib.ExitStack() as stack:
@@ -152,6 +164,9 @@ class SiteWriteTest(unittest.TestCase):
                 stack.enter_context(patch.object(os, 'geteuid', return_value=euid))
                 stack.enter_context(patch.object(os, 'nice', return_value=19))
                 stack.enter_context(patch.object(os, 'getxattr', side_effect=fake_getxattr))
+                stack.enter_context(patch.object(os, 'getgrouplist', return_value=[gid, *extra_groups]))
+                if devices:
+                    stack.enter_context(patch.object(os, 'lstat', side_effect=fake_lstat))
                 stack.enter_context(patch.object(subprocess, 'run', side_effect=fake_run))
                 stack.enter_context(patch.object(pwd, 'getpwnam', side_effect=fake_user))
                 stack.enter_context(contextlib.redirect_stdout(out))
@@ -171,14 +186,18 @@ class SiteWriteTest(unittest.TestCase):
         self.assertEqual((value['result'], value['perm_writable'], value['acl_grants_write']), ('CHECKED', False, False))
         self.assertEqual((value['perm_find_timed_out'], value['acl_scan_timed_out'], value['acl_scan_errors']),
                          (False, False, False))
+        self.assertEqual((value['acl_default_grants_write'], value['parents_writable'], value['symlinks_leave_site']),
+                         (False, False, False))
+        self.assertEqual((value['groups'], value['other_fs_dirs']), (1, 0))
         self.assertEqual(value['acl_entries_scanned'], 2 * (1 + 5 + 3 + 1))  # roots, dirs, files, symlinks
         self.assertEqual(self.status(raw), 'SAFE')
         self.assertNotIn('/', raw)
         find = [a for a in seen if a[0] == '/usr/bin/timeout'][0]
         self.assertEqual(find[:5], ['/usr/bin/timeout', '-k', '10', str(self.module.PERM_SECONDS), 'find'])
-        self.assertEqual(find[7:], ['-xdev', '!', '-type', 'l', '(', '-perm', '-0002', '-o', '-uid', str(FAKE_UID), '-o',
+        self.assertEqual(find[7:], ['!', '-type', 'l', '(', '-perm', '-0002', '-o', '-uid', str(FAKE_UID), '-o',
                                     '-gid', str(FAKE_GID), ')', '-print', '-quit'])
         self.assertNotIn('-prune', find)  # vendor and node_modules included
+        self.assertNotIn('-xdev', find)  # file systems mounted inside the site included
         self.assertEqual(seen[0][:3], ['ionice', '-c3', '-p'])
 
     def test_world_writable_anywhere_including_vendor(self):
@@ -206,6 +225,11 @@ class SiteWriteTest(unittest.TestCase):
                 self.assertIsNone(value['perm_writable'])
                 self.assertEqual(value['perm_find_timed_out'], answer in ('TIMEOUT', (124, b''), (137, b'')))
                 self.assertEqual((value['result'], self.status(raw)), ('INCOMPLETE', 'INCOMPLETE'))
+        raw, _ = self.run_capsule(find_answer=(1, b'', b"find: '/s/cache/a': No such file or directory\n"))
+        self.assertEqual((json.loads(raw)['perm_writable'], self.status(raw)), (False, 'SAFE'))  # vanished cache file
+        raw, _ = self.run_capsule(find_answer=(1, b'', b"find: '/s/cache/a': No such file or directory\n"
+                                                       b"find: '/s/x': Permission denied\n"))
+        self.assertIsNone(json.loads(raw)['perm_writable'])
         raw, _ = self.run_capsule(find_answer=(124, b'/var/www/x\n'))
         self.assertEqual((json.loads(raw)['perm_writable'], self.status(raw)), (True, 'ATTENTION'))
 
@@ -233,11 +257,57 @@ class SiteWriteTest(unittest.TestCase):
                 value = json.loads(raw)
                 self.assertEqual((value['acl_scan_errors'], value['acl_grants_write']), (True, None))
                 self.assertEqual(self.status(raw), 'INCOMPLETE')
+        raw, _ = self.run_capsule(xattrs={'back/src/f.txt': OSError(2, 'vanished')})
+        self.assertEqual(self.status(raw), 'SAFE')  # a cache file disappearing during the walk is not an error
         raw, _ = self.run_capsule(xattrs={'back/src/f.txt': OSError(95, 'not supported')})
         self.assertEqual(self.status(raw), 'SAFE')  # file system without ACL support: nothing to grant
         raw, _ = self.run_capsule(acl_seconds=-1)
         value = json.loads(raw)
         self.assertEqual((value['acl_scan_timed_out'], value['acl_grants_write'], self.status(raw)), (True, None, 'INCOMPLETE'))
+
+    def test_supplementary_groups_count(self):
+        runner_gid = os.getgid()  # the test tree's group; pretend jsm-inspect is in it as a supplementary group
+        raw, _ = self.run_capsule(extra_groups=(runner_gid,))
+        value = json.loads(raw)
+        self.assertEqual((value['groups'], value['perm_writable'], self.status(raw)), (2, False, 'SAFE'))  # no g+w
+        raw, seen = self.run_capsule(extra_groups=(runner_gid,), change=lambda b: (b / 'front/vendor/pkg/f.txt').chmod(0o664))
+        self.assertEqual((json.loads(raw)['perm_writable'], self.status(raw)), (True, 'ATTENTION'))
+        find = [a for a in seen if a[0] == '/usr/bin/timeout'][0]
+        self.assertIn(['-gid', str(runner_gid), '-perm', '-0020'], [find[i:i + 4] for i in range(len(find))])
+        raw, _ = self.run_capsule(extra_groups=(777,), xattrs={'back/src/f.txt': acl(*BASE, (8, 2, 777))})
+        self.assertEqual((json.loads(raw)['acl_grants_write'], self.status(raw)), (True, 'ATTENTION'))
+
+    def test_default_acl_on_directory(self):
+        raw, _ = self.run_capsule(xattrs={('back/vendor', 'system.posix_acl_default'): acl(*BASE, (2, 7, FAKE_UID))})
+        value = json.loads(raw)
+        self.assertEqual((value['acl_default_grants_write'], value['acl_grants_write']), (True, False))
+        self.assertEqual(self.status(raw), 'ATTENTION')
+        raw, _ = self.run_capsule(xattrs={('back/vendor', 'system.posix_acl_default'): acl(*BASE, (8, 4, FAKE_GID))})
+        self.assertEqual(self.status(raw), 'SAFE')  # read only
+
+    def test_other_file_system_inside_site_is_walked_and_counted(self):
+        raw, _ = self.run_capsule(devices={'back/vendor': 987654},
+                                  xattrs={'back/vendor/pkg/f.txt': acl(*BASE, (2, 2, FAKE_UID))})
+        value = json.loads(raw)
+        self.assertEqual((value['other_fs_dirs'], value['acl_grants_write'], self.status(raw)), (1, True, 'ATTENTION'))
+        raw, _ = self.run_capsule(devices={'back/vendor': 987654})
+        value = json.loads(raw)
+        self.assertEqual((value['other_fs_dirs'], self.status(raw)), (1, 'SAFE'))
+        self.assertEqual(value['acl_entries_scanned'], 20)  # the mounted part was walked, not skipped
+
+    def test_parents_of_roots(self):
+        raw, _ = self.run_capsule(uid=os.getuid())  # the temporary parent belongs to the runner = "jsm-inspect"
+        self.assertIs(json.loads(raw)['parents_writable'], True)
+        raw, _ = self.run_capsule(change=lambda b: b.chmod(0o777))
+        self.assertEqual((json.loads(raw)['parents_writable'], self.status(raw)), (True, 'ATTENTION'))
+        raw, _ = self.run_capsule(change=lambda b: b.chmod(0o1777))  # sticky like /tmp: cannot rename the roots
+        self.assertEqual((json.loads(raw)['parents_writable'], self.status(raw)), (False, 'SAFE'))
+
+    def test_symlink_leaving_site_is_reported_not_followed(self):
+        raw, _ = self.run_capsule(change=lambda b: (b / 'front/src/out').symlink_to('/etc'))
+        value = json.loads(raw)
+        self.assertEqual((value['symlinks_leave_site'], self.status(raw)), (True, 'SAFE'))
+        self.assertEqual(value['acl_entries_scanned'], 21)  # the link itself, nothing under /etc
 
     def test_no_user_not_root_missing_roots(self):
         raw, seen = self.run_capsule(user=False)
@@ -248,7 +318,8 @@ class SiteWriteTest(unittest.TestCase):
         self.assertEqual(self.status(raw), 'INCOMPLETE')
         with patch.object(self.module, 'SITE_ROOTS', ('/nonexistent-a', '/nonexistent-b')), \
                 patch.object(os, 'geteuid', return_value=0), \
-                patch.object(pwd, 'getpwnam', return_value=types.SimpleNamespace(pw_uid=1, pw_gid=1)):
+                patch.object(pwd, 'getpwnam', return_value=types.SimpleNamespace(pw_uid=1, pw_gid=1)), \
+                patch.object(os, 'getgrouplist', return_value=[1]):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 try:
@@ -272,7 +343,8 @@ class SiteWriteTest(unittest.TestCase):
         self.assertEqual(self.module.project_remote(self.answer(result='INCOMPLETE'), NONCE)['status'], 'INCOMPLETE')
         for raw in (self.answer(nonce='c' * 32), self.answer(euid=1), self.answer(result='/etc/passwd'),
                     self.answer(extra='PRIVATE'), self.answer(perm_writable='PRIVATE'), self.answer(acl_entries_scanned=-1),
-                    self.answer(acl_entries_scanned='PRIVATE'), b'PRIVATE\n' + good,
+                    self.answer(acl_entries_scanned='PRIVATE'), self.answer(groups=True), self.answer(other_fs_dirs=-2),
+                    self.answer(parents_writable='PRIVATE'), b'PRIVATE\n' + good,
                     good.replace(b'"euid": 0', b'"euid": 1, "euid": 0'), b'x' * 5000):
             with self.subTest(raw=raw[:60]), self.assertRaises(self.module.Refused) as error:
                 self.module.project_remote(raw, NONCE)
