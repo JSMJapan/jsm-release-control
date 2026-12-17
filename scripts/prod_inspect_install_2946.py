@@ -53,11 +53,11 @@ class Refused(Exception):
     """Only fixed safe reason codes cross the process boundary."""
 
 
-def context_ready(env):
+def context_ready(env, workflow=WORKFLOW):
     expected = dict(GITHUB_REPOSITORY=REPO, GITHUB_ACTOR='JSMJapan', GITHUB_TRIGGERING_ACTOR='JSMJapan',
                     GITHUB_REF='refs/heads/main', GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ATTEMPT='1',
                     GITHUB_SERVER_URL='https://github.com', GITHUB_API_URL='https://api.github.com',
-                    GITHUB_WORKFLOW_REF=REPO + '/' + WORKFLOW + '@refs/heads/main')
+                    GITHUB_WORKFLOW_REF=REPO + '/' + workflow + '@refs/heads/main')
     if (any(env.get(name) != value for name, value in expected.items())
             or not re.fullmatch('[0-9a-f]{40}', env.get('GITHUB_SHA', ''))
             or env.get('GITHUB_WORKFLOW_SHA') != env.get('GITHUB_SHA')
@@ -174,10 +174,9 @@ def project_remote(raw, nonce, mode):
                 **{k: value[k] for k in ('result', 'exit', 'readable_denied', 'user_present', 'key_line', 'writes_performed')})
 
 
-def collect(api, env):
-    context_ready(env)
-    mode, pub = inputs_ready(env)
-    files = bundle()
+def admin_ssh(api, env, program, seconds):
+    """Reviewed admin route shared with prod_inspect_verify_3584.py: owner/main environment policy, admin key, exact
+    host pin, fixed ssh options, root@EXPECTED_IP, bounded output. Returns the raw remote stdout bytes."""
     repo = api.get_json(GITHUB, GH_REPO)
     environment = api.get_json(GITHUB, GH_ENV)
     branches = api.get_json(GITHUB, GH_ENV + '/deployment-branch-policies')
@@ -192,8 +191,7 @@ def collect(api, env):
     if (not isinstance(known, str) or len(known) > 16384
             or hashlib.sha256(known.encode('utf-8')).hexdigest() != transport.PIN_SHA256):
         raise Refused('EXACT_TRUSTED_HOST_PIN_REQUIRED')
-    nonce = secrets.token_hex(16)
-    with tempfile.TemporaryDirectory(prefix='jsm-inspect-install-') as folder:
+    with tempfile.TemporaryDirectory(prefix='jsm-inspect-admin-') as folder:
         os.chmod(folder, 0o700)
         identity, hosts = Path(folder) / 'identity', Path(folder) / 'known_hosts'
         transport.private_file(identity, key.replace('\r\n', '\n').rstrip('\n') + '\n')
@@ -206,8 +204,17 @@ def collect(api, env):
                    '-o', 'ConnectTimeout=7', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=10',
                    '-o', 'ServerAliveCountMax=6', '-o', 'LogLevel=ERROR',
                    'root@' + EXPECTED_IP, '/usr/bin/python3', '-I', '-B', '-']
-        transport.SSH_SECONDS = SSH_SECONDS  # install.sh: useradd, copies, one bounded find — more than the 15 s probe
-        result = project_remote(transport.bounded_ssh(command, remote_program(nonce, mode, pub, files)), nonce, mode)
+        transport.SSH_SECONDS = seconds  # more than the 15 s probe: useradd/copies, or bounded checks as jsm-inspect
+        return transport.bounded_ssh(command, program)
+
+
+def collect(api, env):
+    context_ready(env)
+    mode, pub = inputs_ready(env)
+    files = bundle()
+    nonce = secrets.token_hex(16)
+    raw = admin_ssh(api, env, remote_program(nonce, mode, pub, files), SSH_SECONDS)
+    result = project_remote(raw, nonce, mode)
     return dict(result, resource='hostinger:srv1687281', domain='jsmjapan.com', source=SOURCE,
                 control_sha=env['GITHUB_SHA'], mode=mode,
                 workflow_run_url='https://github.com/' + REPO + '/actions/runs/' + env['GITHUB_RUN_ID'])
